@@ -3231,6 +3231,11 @@ def create_task(
     # A governed repair is never an ordinary task, even when a caller reaches
     # this kernel boundary directly with ``gauntlet=False``.  The validation
     # loop is part of the repair contract, not an opt-in convention.
+    # Content cards (blog posts, digests) self-check; no independent verifier
+    # (Christopher, 2026-10-26 "no checker for content jobs", reaffirmed
+    # 2026-11-04). Repairs of content cards still run the Gauntlet below.
+    if gauntlet is None and (assignee or "").strip() in CONTENT_SELF_CHECK_ASSIGNEES:
+        gauntlet_enforced = False
     if declares_repair:
         gauntlet_enforced = True
     # Simple operator/Erika shorthand: assignee="claude" means the direct
@@ -9552,6 +9557,9 @@ class VerificationRequiredError(ValueError):
         )
 
 
+CONTENT_SELF_CHECK_ASSIGNEES = frozenset({"paris_worker", "nightlydigest_worker"})
+
+
 def _resolve_gauntlet_default(
     title: Optional[str], body: Optional[str] = None
 ) -> bool:
@@ -10903,6 +10911,44 @@ def _release_failed_subject_for_verifier(
     return True
 
 
+def _verifier_already_ran_for_this_change(
+    conn: sqlite3.Connection, subject_id: str,
+) -> bool:
+    """True when a verifier child already finished for the subject's current
+    review handoff and nothing changed since (no new review_requested, no
+    non-system comment). Read-only."""
+    lanes = sorted(INDEPENDENT_VERIFIER_LANES)
+    placeholders = ",".join("?" * len(lanes))
+    last_v = conn.execute(
+        "SELECT t.created_at FROM task_links l JOIN tasks t ON t.id = l.child_id "
+        f"WHERE l.parent_id = ? AND t.executor_lane IN ({placeholders}) "
+        "AND t.status IN ('done', 'archived') "
+        "ORDER BY t.created_at DESC LIMIT 1",
+        (subject_id, *lanes),
+    ).fetchone()
+    if last_v is None:
+        return False
+    since = int(last_v["created_at"] or 0)
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'review_requested' "
+        "AND created_at >= ? LIMIT 1",
+        (subject_id, since),
+    ).fetchone() is not None:
+        return False
+    for ev in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'commented' "
+        "AND created_at >= ?",
+        (subject_id, since),
+    ).fetchall():
+        try:
+            author = json.loads(ev["payload"] or "{}").get("author")
+        except ValueError:
+            author = None
+        if author not in _VERIFIER_SYSTEM_AUTHORS:
+            return False
+    return True
+
+
 def _ensure_independent_verifier_child(
     conn: sqlite3.Connection, subject_id: str, *, implementer: Optional[str],
     preferred_lane: Optional[str] = None,
@@ -11038,6 +11084,11 @@ def _ensure_independent_verifier_child(
         return existing
     # No identical re-verification -- see _verifier_respawn_unchanged.
     if _verifier_respawn_unchanged(conn, subject_id):
+        return None
+    # One verifier per change (Christopher, 2026-11-04 gate cleanup): 168 of
+    # 654 re-spawns in 14 days came with no new review handoff and no human
+    # comment, i.e. a second check of the same unchanged work.
+    if _verifier_already_ran_for_this_change(conn, subject_id):
         return None
     # A verifier BLOCKED in the current review episode is stuck, not missing.
     # Its block lives on the child card, so the subject-side guard above never
@@ -12983,7 +13034,14 @@ def sweep_lifecycle_stall_alarms(
     defeat the chain it is watching.
 
     Returns the task ids alarmed on THIS sweep.
+
+    DISABLED 2026-11-04 (Christopher, gate cleanup): no executive channel is
+    configured, so every alarm was recorded undeliverable (461/day) and its
+    5-minute timer wrote ~10k ticks/day. The one stall alarm is Erika's
+    Discord board-wide stall watchdog. The stale scan and its recovery
+    dispositions still run.
     """
+    return []
     now_ts = int(time.time()) if now is None else int(now)
     alarmed: list[str] = []
     for entry in stale:
@@ -15561,16 +15619,9 @@ def record_verification(
             run_id=phase_run_id,
         )
         return True, VERIFICATION_VERIFIED
-    # The failing verdict is committed above too. Record it as a non-binding
-    # candidate before routing, so both route_on_failure outcomes produce one.
-    _extract_lesson_on_failure(
-        conn,
-        task_id,
-        verifier=verifier,
-        reason=reason_text,
-        evidence=evidence,
-        run_id=phase_run_id,
-    )
+    # Failure-side lesson candidates removed 2026-11-04 (Christopher): 933
+    # candidates in 14 days, 3 promoted. Lessons come only from the Gauntlet's
+    # verified fixes (pass extraction + error-meets-fix above).
     if not route_on_failure:
         # Verdict is durable; the task stays in review and stays non-complete.
         return True, VERIFICATION_FAILED
