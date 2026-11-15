@@ -235,10 +235,10 @@ class Invariant:
     #: escalates. >1 only for signals that are legitimately momentary.
     confirm_cycles: int = 1
 
-    def check(self, ctx: "Context") -> list[Finding]:  # pragma: no cover - abstract
+    def check(self, ctx: Context) -> list[Finding]:  # pragma: no cover - abstract
         raise NotImplementedError
 
-    def recover(self, ctx: "Context", finding: Finding) -> Optional[RecoveryOutcome]:
+    def recover(self, ctx: Context, finding: Finding) -> Optional[RecoveryOutcome]:
         return None
 
 
@@ -254,7 +254,7 @@ class Context:
     run_command: Callable[[list[str], int], tuple[int, str]]
     #: Returns ``(card_id, created_new)``. ``created_new`` is False when the
     #: idempotency key already names a live card (e.g. after lost state).
-    create_card: Callable[["Context", Finding, dict, str], tuple[Optional[str], bool]]
+    create_card: Callable[[Context, Finding, dict, str], tuple[Optional[str], bool]]
     now: Callable[[], float] = time.time
     dry_run: bool = False
     #: F3: bounded postcondition polling after a recovery (injected for tests).
@@ -270,7 +270,7 @@ class Context:
 
 
 def _iso(ts: float) -> str:
-    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).isoformat()
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.UTC).isoformat()
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -521,7 +521,7 @@ class _GovernanceCarrier(Invariant):
         self.name = name
         self.tier = tier
 
-    def check(self, ctx: "Context") -> list[Finding]:
+    def check(self, ctx: Context) -> list[Finding]:
         return []
 
 
@@ -537,18 +537,18 @@ class _HoldEscalation(Invariant):
     def __init__(self, tier: str) -> None:
         self.tier = tier
 
-    def check(self, ctx: "Context") -> list[Finding]:
+    def check(self, ctx: Context) -> list[Finding]:
         return []
 
 
 class Controller:
     def __init__(self, ctx: Context, invariants: Iterable[Invariant],
-                 recoveries: Optional[Iterable["RecoveryClass"]] = None) -> None:
+                 recoveries: Optional[Iterable[RecoveryClass]] = None) -> None:
         self.ctx = ctx
         self.invariants = list(invariants)
         self.recoveries = list(default_recovery_classes() if recoveries is None else recoveries)
         self.store = StateStore(ctx.state_dir)
-        self._authorized: dict[str, tuple["RecoveryClass", dict]] = {}
+        self._authorized: dict[str, tuple[RecoveryClass, dict]] = {}
         self._frozen: set = set()
         self._pass_mutations = 0
 
@@ -866,11 +866,13 @@ class Controller:
         rec["card_error"] = card_error
         self.store.record(now, "escalated", fingerprint=finding.fingerprint, reason=reason,
                           card_id=card_id, card_new=card_new, card_error=card_error)
-        if card_id and not card_new:
-            # The escalation already happened (controller state was lost or
-            # reset): the governed card exists, so do not alert a second time.
+        if card_id and (not card_new or not self.ctx.config.get("alert_carded_escalations", False)):
+            # Christopher 2026-11-15: a carded escalation is being handled by the
+            # Gauntlet loop, so no alert. He hears only about what agents cannot close
+            # (the Discord watchdog covers a card that stalls). Config
+            # alert_carded_escalations=true restores the old alert.
             rec["alert_delivered"] = True
-            rec["alert_detail"] = "escalation card already existed; alert not repeated"
+            rec["alert_detail"] = "carded; Gauntlet handles it silently"
         else:
             self._deliver_alert(finding, rec)
         result.escalated.append(finding.fingerprint)
@@ -943,6 +945,10 @@ class Controller:
 
     def _announce_resolved(self, fp: str, rec: dict, via: str) -> None:
         """Queue one resolved notice for an escalation that was announced or carded."""
+        # Christopher 2026-11-15: no alerts for closed items. Resolved notices are off
+        # unless config alert_resolved=true.
+        if not self.ctx.config.get("alert_resolved", False):
+            return
         if self.ctx.dry_run or rec.get("route") == ROUTE_COMPANY:
             return
         if rec.get("alert_delivered") or rec.get("card_id"):
@@ -1003,7 +1009,7 @@ class Controller:
         self._resolve_absent(carrier, present, state, result)
 
     def _recovery_for(self, inv: Invariant, finding: Finding,
-                      reason_override: Optional[str]) -> Optional[tuple["RecoveryClass", dict]]:
+                      reason_override: Optional[str]) -> Optional[tuple[RecoveryClass, dict]]:
         """The authorized class bound to this exact condition, if any.
 
         Never for: an invariant with its own in-code recovery (v1 verifier
@@ -1124,7 +1130,7 @@ class Controller:
         self._recover_with_class(inv, klass, spec, finding, rec, state, result)
         return True
 
-    def _recover_with_class(self, inv: Invariant, klass: "RecoveryClass", spec: dict, finding: Finding,
+    def _recover_with_class(self, inv: Invariant, klass: RecoveryClass, spec: dict, finding: Finding,
                             rec: dict, state: dict, result: PassResult) -> None:
         now = self.ctx.now()
         fp = finding.fingerprint
@@ -1235,7 +1241,7 @@ class Controller:
             return
         result.open.append(fp)
 
-    def _validate(self, inv: Invariant, klass: "RecoveryClass", spec: dict, finding: Finding,
+    def _validate(self, inv: Invariant, klass: RecoveryClass, spec: dict, finding: Finding,
                   rec: dict) -> Optional[str]:
         """REVALIDATE: the exact detector, then the class's own postcondition."""
         if finding.fingerprint in {f.fingerprint for f in self._observe(inv)}:
@@ -1245,7 +1251,7 @@ class Controller:
         except Exception as exc:
             return f"postcondition_raised:{type(exc).__name__}"
 
-    def _recovered(self, fp: str, rec: dict, klass: "RecoveryClass", history: dict,
+    def _recovered(self, fp: str, rec: dict, klass: RecoveryClass, history: dict,
                    result: PassResult, *, via: str) -> None:
         now = self.ctx.now()
         rec["status"] = STATUS_RESOLVED
@@ -1411,7 +1417,7 @@ def alert_text(finding: Finding, rec: dict) -> tuple[str, str]:
         f"fingerprint: {finding.fingerprint}",
         f"reason: {rec.get('escalation_reason')}",
         f"attempts: {rec.get('attempts', 0)}",
-        (f"card: none (company lane; Erika routes to the owning Team Leader)"
+        ("card: none (company lane; Erika routes to the owning Team Leader)"
          if rec.get("route") == ROUTE_COMPANY else
          f"card: {rec.get('card_id') or 'NOT CREATED: ' + str(rec.get('card_error'))}"),
     ]
@@ -1509,7 +1515,7 @@ def _kb():
 
 
 _VERIFICATION_TITLE_RE = re.compile(
-    r"^\s*(independent\s+)?(compliance\s+)?(verif(y|ication)|audit)\b", re.I,
+    r"^\s*(independent\s+)?(compliance\s+)?(verif(y|ication)|audit)\b", re.IGNORECASE,
 )
 
 
@@ -2851,7 +2857,7 @@ def _http_probe(url: str, timeout: float) -> tuple[str, Optional[int], int]:
         response = conn.getresponse()
         status = int(response.status)
         response.close()  # the body is never read
-    except (socket.timeout, TimeoutError):
+    except TimeoutError:
         return HEALTH_TIMEOUT, None, int((time.monotonic() - started) * 1000)
     except (OSError, http.client.HTTPException):
         return HEALTH_UNREACHABLE, None, int((time.monotonic() - started) * 1000)
@@ -3264,8 +3270,8 @@ F2_DETECT_ONLY = (CompanyHealthEndpoints, SharedEndpointsHealthy, SharedUnitsAct
 # ESCALATE-only.
 # ---------------------------------------------------------------------------
 
-import fnmatch  # noqa: E402
-from urllib.parse import urlsplit  # noqa: E402
+import fnmatch
+from urllib.parse import urlsplit
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3281,7 +3287,7 @@ def recovery_authorization_digest(name: str, spec: dict) -> str:
                                      separators=(",", ":")).encode()).hexdigest()
 
 
-def recovery_authorization(config: dict, klass: "RecoveryClass") -> tuple[Optional[dict], Optional[str]]:
+def recovery_authorization(config: dict, klass: RecoveryClass) -> tuple[Optional[dict], Optional[str]]:
     """``(spec, None)`` when authorized, ``(None, None)`` when not enabled, ``(None, problem)`` when invalid."""
     block = config.get("recovery_classes")
     if block is None:
@@ -4461,7 +4467,7 @@ def default_invariants() -> list[Invariant]:
 
 def run_command(argv: list[str], timeout: int) -> tuple[int, str]:
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
+        proc = subprocess.run(argv, capture_output=True, check=False, text=True, timeout=timeout,
                               cwd=str(REPO_ROOT))
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 124, f"{type(exc).__name__}: {exc}"
@@ -4472,7 +4478,7 @@ def make_alert_sender(target: Optional[str]) -> Callable[[str, str], tuple[bool,
     def send(subject: str, text: str) -> tuple[bool, str]:
         if not target:
             return False, "no alert_target configured"
-        rc, out = run_command(
+        rc, _out = run_command(
             [sys.executable, "-m", "hermes_cli.main", "send", "--to", target,
              "--subject", subject, "--quiet", text], 60,
         )

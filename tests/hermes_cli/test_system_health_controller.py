@@ -77,7 +77,8 @@ class Alerts:
 
 
 def _ctx(home: Path, *, clock=None, alerts=None, config=None, run_command=None, dry_run=False):
-    test_config = {"kanban_card_invariants": ["*"]}
+    test_config = {"kanban_card_invariants": ["*"],
+                   "alert_carded_escalations": True, "alert_resolved": True}
     test_config.update(config or {})
     return shc.Context(
         state_dir=home / "state" / "system-health-controller",
@@ -705,7 +706,7 @@ def _write_jobs(home: Path, jobs: list[dict]) -> None:
 
 def _iso(ts: float) -> str:
     import datetime as dt
-    return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).isoformat()
+    return dt.datetime.fromtimestamp(ts, tz=dt.UTC).isoformat()
 
 
 class TestWatchersAreWatched:
@@ -1513,7 +1514,7 @@ class TestRunLeaseConsistency:
         with kb.connect_closing() as conn:
             tid = kb.create_task(conn, title="work", assignee="worker")
             kb.claim_task(conn, tid)
-        late = lambda: time.time() + kb.DEFAULT_CLAIM_TTL_SECONDS + 3600  # noqa: E731
+        late = lambda: time.time() + kb.DEFAULT_CLAIM_TTL_SECONDS + 3600
         findings = shc.RunLeaseConsistency().check(_ctx(kanban_home, clock=late))
         assert _signatures(findings) == [(tid, "running_claim_expired_unreclaimed")]
 
@@ -1904,10 +1905,10 @@ class TestEscalationCardsDispositioned:
 # so the no-content and dormant-exclusion guarantees are proven on the wire.
 # ---------------------------------------------------------------------------
 
-import contextlib as _contextlib  # noqa: E402
-import http.server  # noqa: E402
-import subprocess  # noqa: E402
-import threading  # noqa: E402
+import contextlib as _contextlib
+import http.server
+import subprocess
+import threading
 
 SECRET_BODY = b"SECRET-CUSTOMER-DATA card=4242 ssn=123-45-6789"
 
@@ -1917,7 +1918,7 @@ def _health_server(status=200, delay=0.0, body_delay=0.0):
     hits: list[dict] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             hits.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}})
             if delay:
                 time.sleep(delay)
@@ -2050,7 +2051,7 @@ class TestCompanyHealthEndpoints:
         assert all(f.route == "company" for f in findings)
 
     def test_dormant_company_with_a_reachable_endpoint_is_never_polled(self, kanban_home, tmp_path):
-        with _health_server(200) as (active_url, active_hits), _health_server(200) as (dormant_url, dormant_hits):
+        with _health_server(200) as (active_url, active_hits), _health_server(200) as (_dormant_url, dormant_hits):
             config = _probe_block([("ENT-004", "Orion", "orion-api", active_url)],
                                   excluded=[("ENT-001", "North Caledonia")], record_dir=tmp_path / "rec")
             assert shc.CompanyHealthEndpoints().check(_ctx(kanban_home, config=config)) == []
@@ -2241,7 +2242,7 @@ class TestCompanyIsolation:
     def test_new_boundary_attachments_are_unsafe_per_card(self, kanban_home):
         with kb.connect_closing() as conn:
             orion_card, shared_card = self._board(conn)
-        runner = lambda argv, timeout: (0, "names ENT-004 Orion routing")  # noqa: E731
+        runner = lambda argv, timeout: (0, "names ENT-004 Orion routing")
         findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=self._config(0), run_command=runner))
         assert _signatures(findings) == sorted([(orion_card, "boundary_attachments_on_card"),
                                                 (shared_card, "boundary_attachments_on_card")])
@@ -2286,7 +2287,7 @@ class TestCompanyIsolation:
             assert kb.archive_task(conn, orion_card) is True
             row = conn.execute("SELECT assignee, status FROM tasks WHERE id = ?", (orion_card,)).fetchone()
             assert row["assignee"] is None and row["status"] == "archived"
-        runner = lambda argv, timeout: (0, "")  # noqa: E731
+        runner = lambda argv, timeout: (0, "")
         findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=self._config(0), run_command=runner))
         assert findings == [], [(f.subject, f.signature, f.detail) for f in findings]
 
@@ -2303,7 +2304,7 @@ class TestCompanyIsolation:
                                       expected_run_id=claimed.current_run_id) is True
             assert kb.assign_task(conn, orion_card, None) is True
             assert kb.archive_task(conn, orion_card) is True
-        runner = lambda argv, timeout: (0, "")  # noqa: E731
+        runner = lambda argv, timeout: (0, "")
         findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=self._config(0), run_command=runner))
         assert _signatures(findings) == [(orion_card, "boundary_attachments_on_card")]
         assert findings[0].detail["count"] == "1"
@@ -2491,7 +2492,7 @@ class TestF3ControllerFlow:
         alerts = Alerts()
         klass = FakeRecovery(state, fixes=False)
         clock = Clock()
-        controller, ctx = _fake_controller(kanban_home, state, klass, clock=clock, alerts=alerts)
+        controller, _ctx = _fake_controller(kanban_home, state, klass, clock=clock, alerts=alerts)
         statuses = []
         for _ in range(6):
             statuses.append(controller.run(shc.TIER_LIGHT).status)
@@ -2514,8 +2515,8 @@ class TestF3ControllerFlow:
         result = controller.run(shc.TIER_LIGHT)
         assert klass.recoveries == ["x"] and klass.gates == 1
         assert result.status == shc.AGGREGATE_ESCALATED
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "toggle_detector"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "toggle_detector")
         assert rec["escalation_reason"] == shc.ESCALATION_RECURRED
 
     def test_recurrence_after_the_window_is_a_fresh_bounded_episode(self, kanban_home):
@@ -2534,8 +2535,8 @@ class TestF3ControllerFlow:
         controller, _ = _fake_controller(kanban_home, state, klass)
         result = controller.run(shc.TIER_LIGHT)
         assert klass.recoveries == [] and result.status == shc.AGGREGATE_ESCALATED
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "toggle_detector"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "toggle_detector")
         assert rec["escalation_reason"] == "recovery_refused:ambiguous_state"
 
     def test_deferral_is_bounded(self, kanban_home):
@@ -2703,8 +2704,8 @@ class TestGatewayRestartRecovery:
         systemd = FakeSystemd({"hermes-gateway.service": "active"})
         results, _ = self._run(kanban_home, tmp_path, systemd, clock, 2)
         assert systemd.mutations() == [] and results[-1].status == shc.AGGREGATE_ESCALATED
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "gateway_heartbeat_fresh"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "gateway_heartbeat_fresh")
         assert rec["escalation_reason"] == f"recovery_refused:{decision}"
 
     def test_a_dead_gateway_process_restarts_without_consulting_the_loop_probe(self, kanban_home, tmp_path):
@@ -2741,8 +2742,8 @@ class TestGatewayRestartRecovery:
             _write_gateway(kanban_home, clock, fresh=True)
 
         systemd = FakeSystemd({"hermes-gateway.service": "active"}, on_restart=restart)
-        refresh = lambda: alive["restarted"] and _write_gateway(kanban_home, clock, fresh=True)  # noqa: E731
-        results, ctx = self._run(kanban_home, tmp_path, systemd, clock, 4, before_pass=refresh)
+        refresh = lambda: alive["restarted"] and _write_gateway(kanban_home, clock, fresh=True)
+        results, _ctx = self._run(kanban_home, tmp_path, systemd, clock, 4, before_pass=refresh)
         assert systemd.mutations() == [["python", "-m", "hermes_cli.main", "gateway", "restart"]]
         assert results[0].recovered == [] and len(results[1].recovered) == 1         # needs 2 cycles first
         assert results[-1].status == shc.AGGREGATE_GREEN
@@ -2948,7 +2949,7 @@ class TestLeaseReconciliationRecovery:
         return tid
 
     def _run(self, kanban_home, passes=2):
-        clock = lambda: time.time()  # noqa: E731
+        clock = lambda: time.time()
         controller = shc.Controller(_ctx(kanban_home, clock=clock, config=_lease_config()), [shc.RunLeaseConsistency()])
         return [controller.run(shc.TIER_LIGHT) for _ in range(passes)]
 
@@ -2977,8 +2978,8 @@ class TestLeaseReconciliationRecovery:
         assert results[-1].status == shc.AGGREGATE_ESCALATED
         with kb.connect_closing() as conn:
             assert _board_snapshot(conn, [tid])["rows"] == before["rows"]
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "run_lease_consistency"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "run_lease_consistency")
         assert rec["escalation_reason"] == f"recovery_refused:{reason}"
 
     def test_live_execution_with_fresh_heartbeat_is_never_touched(self, kanban_home):
@@ -3132,8 +3133,8 @@ class TestLifeWikiRetryRecovery:
         config["critical_cron_jobs"] = {}
         result = self._controller(kanban_home, tmp_path, fake, config, clock).run(shc.TIER_DEEP)
         assert fake.triggered == [] and result.status == shc.AGGREGATE_ESCALATED
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "life_wiki_daily_note"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "life_wiki_daily_note")
         assert rec["escalation_reason"] == f"recovery_refused:{reason}"
 
     def test_validator_still_failing_is_bounded_and_escalates(self, kanban_home, tmp_path):
@@ -3225,7 +3226,7 @@ class TestVaultSyncRecovery:
         (work / "b.md").write_text("b", encoding="utf-8")
         _git(work, "add", "b.md")
         _git(work, "commit", "-q", "-m", "b")
-        head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, check=False, text=True).stdout.strip()
         other_bare, other = _git_repo_pair(tmp_path, name="unrelated")
         (other / "c.md").write_text("c", encoding="utf-8")
         _git(other, "add", "c.md")
@@ -3253,8 +3254,8 @@ class TestVaultSyncRecovery:
         ctx = _ctx(kanban_home, clock=time.time, config=_vault_config(tmp_path, work), run_command=silent_push)
         result = shc.Controller(ctx, [shc.RepositoryDrift()]).run(shc.TIER_DEEP)
         assert result.recovered == [] and _remote_head(bare) == remote_before
-        rec = [r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "repository_drift"][0]
+        rec = next(r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "repository_drift")
         assert rec["last_postcondition"] == "remote_does_not_contain_expected_commit"
 
     def test_behind_is_fast_forwarded(self, kanban_home, tmp_path):
@@ -3286,12 +3287,12 @@ class TestVaultSyncRecovery:
             _git(peer, "push", "-q", "origin", "HEAD:refs/heads/main")
             _git(work, "fetch", "-q", "origin")
         remote_before = _remote_head(bare)
-        log_before = subprocess.run(["git", "-C", str(work), "log", "--oneline"], capture_output=True, text=True).stdout
+        log_before = subprocess.run(["git", "-C", str(work), "log", "--oneline"], capture_output=True, check=False, text=True).stdout
         result = self._run(kanban_home, _vault_config(tmp_path, work))
         assert _remote_head(bare) == remote_before and result.status == shc.AGGREGATE_ESCALATED
-        assert subprocess.run(["git", "-C", str(work), "log", "--oneline"], capture_output=True, text=True).stdout == log_before
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "repository_drift" and str(r.get("escalation_reason") or "").startswith("recovery")][0]
+        assert subprocess.run(["git", "-C", str(work), "log", "--oneline"], capture_output=True, check=False, text=True).stdout == log_before
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "repository_drift" and str(r.get("escalation_reason") or "").startswith("recovery"))
         assert rec["escalation_reason"] == f"recovery_refused:{reason}"
 
     @pytest.mark.parametrize("name,path_name,problem", [
@@ -3377,8 +3378,8 @@ class TestEvidenceAttachmentRecovery:
         shc.Controller(_ctx(kanban_home, config=_evidence_config()), [shc.VerifierRouteOpen()]).run(shc.TIER_LIGHT)
         with kb.connect_closing() as conn:
             assert kb.list_attachments(conn, tid) == []
-        rec = [r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
-               if r["invariant"] == "verifier_route_open"][0]
+        rec = next(r for r in shc.StateStore(_ctx(kanban_home).state_dir).load()["fingerprints"].values()
+               if r["invariant"] == "verifier_route_open")
         assert rec["escalation_reason"] == f"recovery_refused:{reason}"
 
     def test_recover_is_idempotent_for_already_attached_content(self, kanban_home):
@@ -3482,7 +3483,7 @@ class TestVaultDriftCoverage:
     def test_grace_expired_unpushed_commit_is_synced_and_proven_on_the_isolated_remote(self, kanban_home, tmp_path):
         bare, work = _git_repo_pair(tmp_path, name="vault")
         _commit_at(work, "old.md", time.time() - 10_000)
-        head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        head = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, check=False, text=True).stdout.strip()
         config = {**_governed(), **_drift_config(tmp_path, [{"name": "vault", "path": str(work),
                                                              "upstream": "origin/main", "change_grace_seconds": 2700}])}
         _authorize(config, "vault_git_sync", repositories={"vault": {"path": str(work), "remote": "origin",
@@ -3525,8 +3526,8 @@ class TestF4PassBounds:
         controller, ctx = _fake_controller(kanban_home, state, klass, clock=clock)
         first = controller.run(shc.TIER_LIGHT)
         assert klass.recoveries == ["x"] and len(first.recovered) == 1
-        waiting = [r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
-                   if r.get("subject") == "y"][0]
+        waiting = next(r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
+                   if r.get("subject") == "y")
         assert waiting["attempts"] == 0 and waiting["waiting_for_pass_budget"] is True
         clock.advance(300)
         second = controller.run(shc.TIER_LIGHT)
@@ -3596,8 +3597,8 @@ def _ledger(ctx):
 
 
 def _fp_record(ctx, invariant="toggle_detector", subject="x"):
-    return [r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
-            if r["invariant"] == invariant and r["subject"] == subject][0]
+    return next(r for r in shc.StateStore(ctx.state_dir).load()["fingerprints"].values()
+            if r["invariant"] == invariant and r["subject"] == subject)
 
 
 class OtherToggle(Toggle):
@@ -4023,7 +4024,7 @@ def _add_worktree(repo, path, branch):
 
 
 def _real_run(argv, timeout):
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    proc = subprocess.run(argv, capture_output=True, check=False, text=True, timeout=timeout)
     return proc.returncode, proc.stdout
 
 
@@ -4108,7 +4109,7 @@ class TestMergedWorktreeRemoval:
         repo, trees = shared_repo
         merged = _add_worktree(repo, trees / "merged", "feat/merged")
         alerts, clock = Alerts(), Clock()
-        controller, ctx = self._controller(kanban_home, repo, trees, alerts, clock)
+        controller, _ctx = self._controller(kanban_home, repo, trees, alerts, clock)
         original_gate = shc.MergedWorktreeRemoval.gate
 
         def dirty_then_gate(self, ctx, finding, rec, spec):
@@ -4173,7 +4174,7 @@ class TestAdjudicatedIncidents:
     def test_new_false_verified_record_is_still_escalated(self, kanban_home):
         with kb.connect_closing() as conn:
             ruled = _bare_lane_verified_closure(conn)
-            fresh = _bare_lane_verified_closure(conn, title="new false closure")
+            _bare_lane_verified_closure(conn, title="new false closure")
         result = shc.Controller(_ctx(kanban_home, config=self._adjudicated(ruled)),
                                 [shc.VerifiedClosureAttributable()]).run(shc.TIER_DEEP)
         assert len(result.escalated) == 1   # only the fresh record; the ruled one is skipped
@@ -4190,3 +4191,18 @@ class TestAdjudicatedIncidents:
                                             {"condition": "a|b|c", "ruling": "r"}]}
         assert shc.adjudicated_conditions(config) == {"a|b|c"}
         assert shc.adjudicated_conditions({}) == set()
+
+
+def test_default_is_silent_for_carded_and_resolved(tmp_path):
+    """Christopher 2026-11-15: carded escalations and resolved notices send nothing by default."""
+    import types
+    class _A:
+        sent = []
+        def __call__(self, s, t): self.sent.append((s, t)); return True, "ok"
+    a = _A()
+    c = shc.Controller.__new__(shc.Controller)
+    c.ctx = types.SimpleNamespace(config={}, dry_run=False, send_alert=a)
+    c._alert_queue = []
+    c._announce_resolved("fp", {"alert_delivered": True, "card_id": "t_00000000"}, "condition_cleared")
+    c._flush_resolved()
+    assert a.sent == []
