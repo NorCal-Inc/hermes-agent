@@ -1291,7 +1291,15 @@ class Controller:
         rec = state["fingerprints"][fp]
         if entering:
             rec["alert_delivered"] = False
-        # One alert per episode: queued on entry, retried only while undelivered
+            rec["held_since"] = _iso(self.ctx.now())
+        # Christopher 2026-11-15: tell him only what the system could not close.
+        # Most holds clear on their own within minutes, so the one alert per
+        # episode waits until the hold has lasted held_alert_after_seconds.
+        grace = float(self.ctx.config.get("held_alert_after_seconds", 7200))
+        since = _parse_ts(rec.get("held_since")) or self.ctx.now()
+        if grace > 0 and not rec.get("alert_delivered") and self.ctx.now() - since < grace:
+            return
+        # One alert per episode: retried only while undelivered
         # (bounded by MAX_ALERT_ATTEMPTS like every other alert), never repeated.
         self._deliver_alert(finding, rec)
 

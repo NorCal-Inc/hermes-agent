@@ -78,7 +78,7 @@ class Alerts:
 
 def _ctx(home: Path, *, clock=None, alerts=None, config=None, run_command=None, dry_run=False):
     test_config = {"kanban_card_invariants": ["*"],
-                   "alert_carded_escalations": True, "alert_resolved": True}
+                   "alert_carded_escalations": True, "alert_resolved": True, "held_alert_after_seconds": 0}
     test_config.update(config or {})
     return shc.Context(
         state_dir=home / "state" / "system-health-controller",
@@ -339,6 +339,26 @@ class TestVerifierRequeueGuardHeld:
     escalated ``recovery_budget_exhausted`` and took boot to READY: NO. A
     guard-held subject is a human's turn: held, visible, alerted once, never
     recovered, escalated or DEGRADED."""
+
+    def test_held_alert_waits_for_the_grace_window(self, kanban_home):
+        """Christopher 2026-11-15: only tell him what was not closed. A hold that
+        clears inside held_alert_after_seconds sends nothing; one that lasts sends one."""
+        clock, alerts = Clock(), Alerts()
+        controller = shc.Controller(
+            _ctx(kanban_home, clock=clock, alerts=alerts, config={"held_alert_after_seconds": 7200}),
+            [shc.VerifierRouteOpen()])
+        _blocked_subject(controller, clock)
+        controller.run(shc.TIER_LIGHT)
+        assert alerts.sent == []
+        clock.advance(3600)
+        controller.run(shc.TIER_LIGHT)
+        assert alerts.sent == []
+        clock.advance(3700)
+        controller.run(shc.TIER_LIGHT)
+        assert len(alerts.sent) == 1 and "HELD awaiting human" in alerts.sent[0][0]
+        clock.advance(600)
+        controller.run(shc.TIER_LIGHT)
+        assert len(alerts.sent) == 1
 
     def test_blocker_is_held_and_light_status_stays_green(self, kanban_home):
         clock, alerts = Clock(), Alerts()

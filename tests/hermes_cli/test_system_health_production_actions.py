@@ -72,7 +72,7 @@ def _ctx(home: Path, *, clock=None, alerts=None, config=None, kanban=None):
     # The live model (norcal/health/health-controller.json): governed exceptions, no entries.
     test_config = {
         "kanban_card_invariants": ["company_isolation"],
-        "alert_carded_escalations": True, "alert_resolved": True,
+        "alert_carded_escalations": True, "alert_resolved": True, "held_alert_after_seconds": 0,
         "state_model": shc.STATE_MODEL_GOVERNED,
         "governed_exceptions": {
             "temporary": True, "authorized_by": "Christopher, 2026-10-11 (test)",
