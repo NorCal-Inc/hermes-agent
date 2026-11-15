@@ -5138,6 +5138,48 @@ def _open_auto_repair(
     return repair_id
 
 
+def _repair_deferred_at_cap(conn: sqlite3.Connection, subject_id: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? "
+        "AND kind = 'repair_deferred_pending_recurrence' LIMIT 1",
+        (subject_id,),
+    ).fetchone() is not None
+
+
+def _retire_capped_repair(
+    conn: sqlite3.Connection, repair_id: str, subject_id: str,
+) -> None:
+    """Archive a repair card stopped by the five-attempt cap, plus its open
+    independent-verifier children (2026-11-15 board cleanup root fix)."""
+    kids = [
+        r["id"] for r in conn.execute(
+            "SELECT c.id FROM task_links l JOIN tasks c ON c.id = l.child_id "
+            "WHERE l.parent_id = ? AND c.executor_lane IN (?, ?) "
+            "AND c.status NOT IN ('done', 'archived', 'running')",
+            (repair_id, EXECUTOR_LANE_CODEX_VERIFY, EXECUTOR_LANE_CLAUDE_VERIFY),
+        ).fetchall()
+    ]
+    with contextlib.suppress(Exception):
+        unlink_tasks(conn, repair_id, subject_id)
+    with write_txn(conn):
+        _append_event(
+            conn, repair_id, "repair_superseded",
+            {"next_repair_id": None, "subject_id": subject_id,
+             "routed_to": "deferred_pending_recurrence",
+             "retired_verifiers": kids},
+        )
+        add_comment(
+            conn, repair_id, "recovery-lane",
+            f"Five-attempt cap reached for {subject_id}; this failed repair "
+            "is retired (deferred pending recurrence). The subject card "
+            "carries the incident; a fresh occurrence opens a new repair.",
+        )
+    for k in kids:
+        with contextlib.suppress(Exception):
+            archive_task(conn, k)
+    archive_task(conn, repair_id)
+
+
 def supersede_auto_repair(
     conn: sqlite3.Connection, repair_id: str, *, reason: str,
 ) -> Optional[str]:
@@ -5172,6 +5214,13 @@ def supersede_auto_repair(
     )
     if new_id is None:
         if not block_loop_repair_pending(conn, subject_id):
+            if _repair_deferred_at_cap(conn, subject_id):
+                # 2026-11-15: the five-attempt cap stopped the next repair.
+                # Retire this failed repair card and its open verifier
+                # children so the board keeps ONE card (the subject) for the
+                # incident instead of a review/blocked pile nobody can move.
+                _retire_capped_repair(conn, repair_id, subject_id)
+                return subject_id
             return None
         # Routed to diagnosis: retire this card so it no longer holds the subject.
         with contextlib.suppress(Exception):
@@ -12937,6 +12986,32 @@ def resolve_stale_gauntlet_dispositions(
             # ~2 hours, one every 5-6 minutes). Deterministic, no LLM retry.
             stuck_verifier = _blocked_verifier_child(conn, task_id)
             if stuck_verifier is not None:
+                # 2026-11-15: a stuck verifier gets the one deterministic
+                # lane swap (t_ab80ef2a) instead of only being surfaced every
+                # tick; the dead card is archived so it stops holding the leg.
+                swapped = None
+                with contextlib.suppress(Exception):
+                    swapped = swap_verifier_lane_once(
+                        conn, stuck_verifier,
+                        reason="verifier blocked; stale sweep lane swap",
+                    )
+                if swapped is not None:
+                    with contextlib.suppress(Exception):
+                        archive_task(conn, stuck_verifier)
+                    recompute_ready(conn)
+                    with write_txn(conn):
+                        _append_event(
+                            conn, task_id, "gauntlet_stale_disposition",
+                            {
+                                "action": "verifier_stuck_lane_swapped",
+                                "verifier_task": swapped,
+                                "previous_verifier": stuck_verifier,
+                                "detected_at": now_ts,
+                                "source": "stale_supervision",
+                            },
+                        )
+                    routed.append(task_id)
+                    continue
                 if _verifier_stuck_alarm_is_owed(conn, task_id, stuck_verifier):
                     with write_txn(conn):
                         _append_event(

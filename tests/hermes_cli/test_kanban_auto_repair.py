@@ -308,7 +308,7 @@ class TestRepairLoopNoNesting:
     def test_gate_green_when_subject_reconciled_overtaken(self, kanban_home):
         # t_0adeb90a: the repair closed its subject as overtaken; gate stayed red.
         with kb.connect_closing() as conn:
-            tid, first = self._tripped(conn)
+            tid, _first = self._tripped(conn)
             ok, why = kb.reconcile_overtaken_by_events(
                 conn, tid, actor="claude", reason="superseded",
                 evidence="other card", superseded_by=None,
@@ -476,7 +476,7 @@ class TestRepairCompletionResumesSubject:
 # repair that records a change releases exactly one new verifier.
 # ---------------------------------------------------------------------------
 
-from tests.hermes_cli.test_kanban_self_review_recovery import (  # noqa: E402
+from tests.hermes_cli.test_kanban_self_review_recovery import (
     _repair_and_hand_off,
     _run_verifier,
     _subject_awaiting_verification,
@@ -802,8 +802,33 @@ class TestFiveAttemptCap:
             # card rooted at the SAME subject -- the count must not reset, and
             # the renamed replacement is refused too.
             out = kb.supersede_auto_repair(conn, ids[-1], reason="gate red")
-            assert out is None
-            assert len(kb._repair_ids_for_subject(conn, tid)) == 5
+            # 2026-11-15: at the cap the failed repair is retired (archived)
+            # and the subject id is returned; still no sixth card.
+            assert out == tid
+            assert kb.get_task(conn, ids[-1]).status == "archived"
+            assert kb.get_task(conn, tid).status not in ("done", "archived")
+            started = _events(conn, tid, "repair_started")
+            assert len(started) == 5
+
+    def test_capped_repair_retires_its_open_verifier(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject(conn)
+            _ids = [
+                _open_and_close_repair(conn, tid, "identical boom", n)
+                for n in range(1, 5)
+            ]
+            last = kb._open_auto_repair(conn, tid, cause="identical boom", trigger="five_cap_test")
+            kb.record_auto_repair(conn, last, root_cause="r5", change="c5", check="k5")
+            v = kb.create_task(conn, title="Independent verification: x", assignee="codex",
+                               parents=[last])
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET executor_lane=?, status='blocked' WHERE id=?",
+                             (kb.EXECUTOR_LANE_CODEX_VERIFY, v))
+            out = kb.supersede_auto_repair(conn, last, reason="verifier FAIL")
+            assert out == tid
+            assert kb.get_task(conn, last).status == "archived"
+            assert kb.get_task(conn, v).status == "archived"
+            assert len(_events(conn, tid, "repair_started")) == 5
 
     def test_fresh_incident_starts_its_own_attempt_count(self, kanban_home):
         """A fresh occurrence is a new incident: the cap does not block it."""
@@ -826,18 +851,18 @@ class TestFiveAttemptCap:
 
 
 @pytest.mark.usefixtures("_advisory_budget_local")
-class TestFiveAttemptCapStaysAdvisory:
-    def test_advisory_mode_records_nothing_blocking_and_still_opens(self, kanban_home):
-        """Unproved behavior stays advisory per operations.md gate policy."""
+class TestFiveAttemptCapIgnoresAdvisoryMode:
+    def test_advisory_mode_still_enforces_cap(self, kanban_home):
+        """Christopher's hard cap binds even when attempt-budget mode is advisory."""
         with kb.connect_closing() as conn:
             tid = _subject(conn)
-            ids = [
+            _ids = [
                 _open_and_close_repair(conn, tid, "identical boom", n)
                 for n in range(1, 6)
             ]
             sixth = kb._open_auto_repair(
                 conn, tid, cause="identical boom", trigger="five_cap_test",
             )
-            assert sixth is not None
-            assert len(kb._repair_ids_for_subject(conn, tid)) == 6
-            assert _events(conn, tid, "repair_deferred_pending_recurrence") == []
+            assert sixth is None
+            assert len(kb._repair_ids_for_subject(conn, tid)) == 5
+            assert len(_events(conn, tid, "repair_deferred_pending_recurrence")) == 1

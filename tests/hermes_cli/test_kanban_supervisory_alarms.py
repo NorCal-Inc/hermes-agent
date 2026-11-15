@@ -1052,44 +1052,49 @@ class TestStaleDispositionActuator:
             ).fetchone()
             assert vrow["status"] == "blocked"
 
-            # First stale tick: no live child (the only one is blocked), so
-            # the naive path would have minted a brand-new verifier here.
+            def _kids():
+                return conn.execute(
+                    "SELECT c.id, c.status, c.executor_lane FROM task_links l "
+                    "JOIN tasks c ON c.id = l.child_id "
+                    "WHERE l.parent_id = ? AND c.executor_lane IN (?, ?) "
+                    "AND c.status != 'archived'",
+                    (tid, kb.EXECUTOR_LANE_CODEX_VERIFY, kb.EXECUTOR_LANE_CLAUDE_VERIFY),
+                ).fetchall()
+
+            first_lane = conn.execute(
+                "SELECT executor_lane FROM tasks WHERE id = ?", (verifier,),
+            ).fetchone()["executor_lane"]
+            # 2026-11-15: first stale tick swaps the stuck verifier ONCE to
+            # the other lane (t_ab80ef2a) and archives the dead card.
             result = kb.resolve_stale_gauntlet_dispositions(
                 conn, [self._entry(tid)], now=1_700_000_300,
             )
-            assert result["verifier_routed"] == []
-            assert result["verifier_stuck_alarmed"] == [tid]
-            assert result["unresolved"] == [tid]
-
-            # No new child was created (in either verifier lane).
-            children = conn.execute(
-                "SELECT c.id FROM task_links l JOIN tasks c ON c.id = l.child_id "
-                "WHERE l.parent_id = ? AND c.executor_lane IN (?, ?)",
-                (tid, kb.EXECUTOR_LANE_CODEX_VERIFY, kb.EXECUTOR_LANE_CLAUDE_VERIFY),
-            ).fetchall()
-            assert [c["id"] for c in children] == [verifier]
-
+            assert result["verifier_routed"] == [tid]
+            kids = _kids()
+            assert len(kids) == 1 and kids[0]["id"] != verifier
+            assert kids[0]["executor_lane"] != first_lane
+            assert conn.execute(
+                "SELECT status FROM tasks WHERE id = ?", (verifier,),
+            ).fetchone()["status"] == "archived"
             events = _events(conn, tid, "gauntlet_stale_disposition")
-            assert len(events) == 1
-            assert events[0][1]["action"] == "verifier_stuck_surfaced"
-            assert events[0][1]["verifier_task"] == verifier
+            assert events[-1][1]["action"] == "verifier_stuck_lane_swapped"
+            swapped = kids[0]["id"]
 
-            # A second stale tick against the SAME stuck child must not
-            # re-alarm (once per stuck child, not once per tick).
+            # The swapped verifier also blocks: no second swap, surfaced once,
+            # never multiplied.
+            kb.recompute_ready(conn)
+            assert kb.claim_task(conn, swapped)
+            assert kb.block_task(conn, swapped, reason="stuck too", kind="needs_input")
             result2 = kb.resolve_stale_gauntlet_dispositions(
                 conn, [self._entry(tid)], now=1_700_000_600,
             )
-            assert result2["verifier_stuck_alarmed"] == []
+            assert result2["verifier_stuck_alarmed"] == [tid]
             assert result2["unresolved"] == [tid]
-            events_after = _events(conn, tid, "gauntlet_stale_disposition")
-            assert len(events_after) == 1
-
-            children_after = conn.execute(
-                "SELECT c.id FROM task_links l JOIN tasks c ON c.id = l.child_id "
-                "WHERE l.parent_id = ? AND c.executor_lane IN (?, ?)",
-                (tid, kb.EXECUTOR_LANE_CODEX_VERIFY, kb.EXECUTOR_LANE_CLAUDE_VERIFY),
-            ).fetchall()
-            assert [c["id"] for c in children_after] == [verifier]
+            result3 = kb.resolve_stale_gauntlet_dispositions(
+                conn, [self._entry(tid)], now=1_700_000_900,
+            )
+            assert result3["verifier_stuck_alarmed"] == []
+            assert [k["id"] for k in _kids()] == [swapped]
 
     def test_stale_subject_with_verified_completed_repair_is_reconciled(self, kanban_home):
         with kb.connect_closing() as conn:
@@ -1374,7 +1379,7 @@ class TestStaleDispositionActuator:
         parked_at = 1_789_409_538
         with kb.connect_closing() as conn:
             tid, _ = self._infrastructure_park(conn, monkeypatch, parked_at=parked_at)
-            stale, result = self._sweep(conn, monkeypatch, parked_at + 360, 300)
+            _stale, result = self._sweep(conn, monkeypatch, parked_at + 360, 300)
             assert result["infrastructure_released"] == [tid]
             assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "ready"
             assert _events(conn, tid, "infrastructure_release_withheld") == []
