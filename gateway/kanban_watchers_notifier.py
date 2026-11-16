@@ -661,6 +661,42 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
 }
 
 
+# Christopher 2026-11-15: "alerts are for me to fix, otherwise erika needs to handle that
+# stuff silently". In-between Gauntlet steps (review, repair, verifier returns, blocks the
+# loop fixes) still wake the owner agent but post nothing to chat. Chat gets: a requested
+# task finishing, a worker giving up, a repair that cannot start, or a question for him.
+_QUIET_PING_KINDS = frozenset({
+    "review_requested", "changes_requested", "repair_started",
+    "standalone_review_fail_routed_to_repair", "repair_completed_subject_resumed",
+    "verification_failed", "verification_acceptance_missing", "notification_delivery_failed",
+    "status", "crashed", "timed_out", "block_loop_detected", "linked_task_gave_up",
+    *_VERIFIER_RETURN_KINDS,
+})
+_LOOP_TITLE_PREFIXES = ("Independent verification:", "Repair:", "Repair drift:", "Health controller:")
+
+
+QUIET_LOOP_PINGS = True  # tests flip this to exercise the full per-event ping set
+
+
+def _quiet_ping(ev: Any, task: Any) -> bool:
+    """True when this event is internal loop traffic Christopher does not need to see."""
+    if not QUIET_LOOP_PINGS:
+        return False
+    if ev.kind == "blocked":
+        return (ev.payload or {}).get("kind") != "needs_input"
+    if ev.kind in _QUIET_PING_KINDS:
+        return True
+    title = (getattr(task, "title", "") or "").lstrip()
+    if title.startswith(_LOOP_TITLE_PREFIXES):
+        return ev.kind != "gave_up"
+    try:
+        from hermes_cli import kanban_db as _kdb
+        lanes = _kdb.INDEPENDENT_VERIFIER_LANES
+    except Exception:
+        lanes = ()
+    return bool(task is not None and getattr(task, "executor_lane", None) in lanes and ev.kind != "gave_up")
+
+
 # --- Delivery of one claimed batch (one subscription, N events) ---
 
 
@@ -923,6 +959,8 @@ class _KanbanNotification:
                 continue
             if not self.send_passive:
                 # Wake-only: the wake path is the sole delivery and resolves the counter.
+                continue
+            if _quiet_ping(ev, self.task):
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue

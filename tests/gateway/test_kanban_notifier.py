@@ -12,6 +12,37 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_notify as kbn
 
+
+@pytest.fixture(autouse=True)
+def _full_ping_set(monkeypatch):
+    """These tests pin the per-event ping contract; production runs quiet (2026-11-15)."""
+    from gateway import kanban_watchers_notifier as _kwn
+    monkeypatch.setattr(_kwn, "QUIET_LOOP_PINGS", False)
+
+
+def test_quiet_mode_hides_loop_steps_but_keeps_requested_results(monkeypatch):
+    """Christopher 2026-11-15: only what he must act on, or a requested task finishing."""
+    from types import SimpleNamespace as NS
+    from gateway import kanban_watchers_notifier as _kwn
+    monkeypatch.setattr(_kwn, "QUIET_LOOP_PINGS", True)
+    plain = NS(title="Pull today's Fieldy conversation", executor_lane="worker")
+    loop = NS(title="Independent verification: t_1", executor_lane="codex_verify")
+    repair = NS(title="Repair: fix blog gap", executor_lane="worker")
+
+    def ev(event_kind, **payload):
+        return NS(kind=event_kind, payload=payload)
+
+    for k in ("review_requested", "repair_started", "verification_failed", "block_loop_detected", "status"):
+        assert _kwn._quiet_ping(ev(k), plain)
+    assert _kwn._quiet_ping(ev("blocked"), plain)
+    assert not _kwn._quiet_ping(ev("blocked", kind="needs_input"), plain)
+    assert not _kwn._quiet_ping(ev("completed"), plain)
+    assert not _kwn._quiet_ping(ev("gave_up"), plain)
+    assert not _kwn._quiet_ping(ev("repair_start_failed"), plain)
+    assert _kwn._quiet_ping(ev("completed"), loop)
+    assert _kwn._quiet_ping(ev("completed"), repair)
+    assert not _kwn._quiet_ping(ev("gave_up"), repair)
+
 # D8 (defect packet t_db0af7e0): every path that writes ``tasks.assignee``
 # now checks it against the profile registry, not just ``assign_task``. The
 # identities used below ("worker", "w") are synthetic and are not profile
