@@ -273,6 +273,8 @@ def _add_norcal_commands(kanban_parser: argparse.ArgumentParser) -> None:
     p_rrec.add_argument("--root-cause", required=True, help="Why it failed")
     p_rrec.add_argument("--change", required=True, help="What was changed")
     p_rrec.add_argument("--check", required=True, help="How the fix was checked")
+    p_rrec.add_argument("--lesson", required=True,
+                        help="Prevention rule: 'When <situation>, do <action>, because <what went wrong>'")
     p_rrec.add_argument("--author", default=None)
 
     p_rgate = sub.add_parser(
@@ -2072,7 +2074,7 @@ def _cmd_repair_record(args: argparse.Namespace) -> int:
             repair_id = kb.record_auto_repair(
                 conn, args.task_id,
                 root_cause=args.root_cause, change=args.change,
-                check=args.check, author=author,
+                check=args.check, author=author, lesson=args.lesson,
             )
     except ValueError as exc:
         print(f"kanban: repair-record refused: {exc}", file=sys.stderr)

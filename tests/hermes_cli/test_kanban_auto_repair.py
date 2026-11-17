@@ -18,6 +18,8 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 
+_RULE = ("When a scheduled job holds a stale lock at start, do clear it before running, because the leftover lock blocked every later run.")
+
 pytestmark = pytest.mark.usefixtures("all_assignees_spawnable")
 
 
@@ -124,7 +126,7 @@ class TestBreakerTripCreatesRepair:
                 # Real repair cards cannot close without a recorded change.
                 kb.record_auto_repair(
                     conn, repair_id, root_cause="r",
-                    change=f"change {len(repair_ids)}", check="c",
+                    change=f"change {len(repair_ids)}", lesson=_RULE, check="c",
                 )
                 # The repair ran and closed; the subject reran and failed again.
                 with kb.write_txn(conn):
@@ -187,6 +189,32 @@ class TestRepairGate:
         kb._record_task_failure(conn, tid, error, outcome="crashed", failure_limit=1)
         return tid, kb.open_repair_for_subject(conn, tid)
 
+    def test_gate_red_without_a_rule_and_status_lines_refused(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid, _repair_id = self._tripped(conn)
+            kb.record_auto_repair(conn, tid, root_cause="r", change="c", check="k")
+            ok, reason = kb.auto_repair_gate(conn, tid)
+            assert not ok and "prevention rule" in reason
+            with pytest.raises(ValueError):
+                kb.record_auto_repair(
+                    conn, tid, root_cause="r", change="c", check="k",
+                    lesson="Verification FAILED for task t_1234abcd (verifier x): no reason",
+                )
+            assert kb.lesson_rule_problem("fixed it") is not None
+            assert kb.lesson_rule_problem(_RULE) is None
+
+    def test_rule_is_candidate_until_subject_passes(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid, repair_id = self._tripped(conn)
+            kb.record_auto_repair(conn, tid, root_cause="r", change="c", check="k", lesson=_RULE)
+            row = conn.execute(
+                "SELECT id, active FROM task_lessons WHERE source_task_id = ? "
+                "AND retired_at IS NULL", (repair_id,)).fetchone()
+            assert row is not None and row["active"] == 0
+            assert kb._activate_repair_lessons(conn, tid, "codex_verify:test") == [row["id"]]
+            assert conn.execute("SELECT active FROM task_lessons WHERE id = ?",
+                                (row["id"],)).fetchone()[0] == 1
+
     def test_gate_red_until_a_repair_is_recorded(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, repair_id = self._tripped(conn)
@@ -196,7 +224,7 @@ class TestRepairGate:
                 kb.record_auto_repair(conn, tid, root_cause="x", change="", check="y")
             assert kb.record_auto_repair(
                 conn, tid, root_cause="stale lock", change="clear lock on start",
-                check="reran the job",
+                lesson=_RULE, check="reran the job",
             ) == repair_id
             ok, reason = kb.auto_repair_gate(conn, tid)
             assert ok, reason
@@ -205,7 +233,7 @@ class TestRepairGate:
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
             kb.record_auto_repair(
-                conn, first, root_cause="a", change="Clear the lock", check="c",
+                conn, first, root_cause="a", change="Clear the lock", lesson=_RULE, check="c",
             )
             with kb.write_txn(conn):
                 conn.execute("UPDATE tasks SET status='done' WHERE id=?", (first,))
@@ -215,13 +243,13 @@ class TestRepairGate:
             assert second and second != first
             assert "Clear the lock" in kb.get_task(conn, second).body
             kb.record_auto_repair(
-                conn, second, root_cause="a", change="clear  the LOCK", check="c",
+                conn, second, root_cause="a", change="clear  the LOCK", lesson=_RULE, check="c",
             )
             ok, reason = kb.auto_repair_gate(conn, tid)
             assert not ok and "same as previous repair" in reason
             kb.record_auto_repair(
                 conn, second, root_cause="lock never released",
-                change="release the lock in the finally block", check="c",
+                change="release the lock in the finally block", lesson=_RULE, check="c",
             )
             ok, _ = kb.auto_repair_gate(conn, tid)
             assert ok
@@ -230,7 +258,7 @@ class TestRepairGate:
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
             kb.record_auto_repair(
-                conn, first, root_cause="a", change="clear the lock", check="c",
+                conn, first, root_cause="a", change="clear the lock", lesson=_RULE, check="c",
             )
             nxt = kb.supersede_auto_repair(conn, first, reason="gate still red")
             assert nxt and nxt != first
@@ -263,7 +291,7 @@ class TestRepairLoopNoNesting:
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
             kb.record_auto_repair(
-                conn, first, root_cause="a", change="clear the lock", check="c",
+                conn, first, root_cause="a", change="clear the lock", lesson=_RULE, check="c",
             )
             nxt = kb._start_verifier_fail_repair(conn, first, "verifier: still broken")
             assert nxt and nxt != first
@@ -734,7 +762,7 @@ def _open_and_close_repair(conn, tid, error, n):
     assert rid is not None
     kb.record_auto_repair(
         conn, rid, root_cause=f"why {n}", change=f"distinct change {n}",
-        check=f"check {n}",
+        lesson=_RULE, check=f"check {n}",
     )
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET status='done' WHERE id=?", (rid,))
@@ -818,7 +846,7 @@ class TestFiveAttemptCap:
                 for n in range(1, 5)
             ]
             last = kb._open_auto_repair(conn, tid, cause="identical boom", trigger="five_cap_test")
-            kb.record_auto_repair(conn, last, root_cause="r5", change="c5", check="k5")
+            kb.record_auto_repair(conn, last, root_cause="r5", change="c5", lesson=_RULE, check="k5")
             v = kb.create_task(conn, title="Independent verification: x", assignee="codex",
                                parents=[last])
             with kb.write_txn(conn):

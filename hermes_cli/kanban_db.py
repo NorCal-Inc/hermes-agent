@@ -4713,6 +4713,176 @@ def resolve_repair_card(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     return open_repair_for_subject(conn, task_id)
 
 
+REPAIR_LESSON_CREATED_PREFIX = "repair:"
+REPAIR_LESSON_APPLICABILITY = "lane:claude_recovery"
+_LESSON_TRIGGER_RE = re.compile(r"\b(when|whenever|if|before|after|while|for any|on any)\b", re.IGNORECASE)
+_LESSON_STATUS_RE = re.compile(
+    r"(^\s*(verification (failed|passed)|resolved in task|passed|failed|done|fixed|status)\b"
+    r"|no summary recorded|^\s*task t_[0-9a-f]+ )",
+    re.IGNORECASE,
+)
+
+
+def lesson_rule_problem(text: Optional[str]) -> Optional[str]:
+    """Why ``text`` is not a usable rule, or None when it is.
+
+    Christopher 2026-11-17: 1,085 of 1,397 lessons were retired because they
+    were status lines ("Verification FAILED for task X"), not rules. A lesson
+    must say WHEN it applies and WHAT to do, in the shape
+    "When <situation>, do <action>, because <what went wrong>".
+    """
+    t = (text or "").strip()
+    if not t:
+        return "empty lesson"
+    if len(t) < 40 or len(t.split()) < 8:
+        return "too short to be a rule"
+    if _LESSON_STATUS_RE.search(t):
+        return "reads like a status message, not a rule"
+    if not _LESSON_TRIGGER_RE.search(t):
+        return "no trigger: say WHEN it applies (When/If/Before ...)"
+    return None
+
+
+LESSON_RULE_HINT = (
+    "Write it as: 'When <situation>, do <action>, because <what went wrong>'."
+)
+
+
+def _record_repair_lesson(
+    conn: sqlite3.Connection, repair_id: str, lesson: str, author: Optional[str],
+) -> Optional[int]:
+    """Store the repair's rule as a candidate keyed by the failure it fixed.
+
+    Retrievable at once by error signature (``lessons_for_error``); it binds
+    nothing until the subject passes independent verification
+    (``_activate_repair_lessons``). A re-record supersedes the earlier rule.
+    Never raises.
+    """
+    try:
+        subjects = relation_targets(conn, repair_id, RELATION_REPAIRS)
+        subject_id = subjects[0] if subjects else None
+        cause = ""
+        tenant = None
+        if subject_id:
+            for ev in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = "
+                "'repair_started' ORDER BY id DESC", (subject_id,),
+            ):
+                try:
+                    p = json.loads(ev["payload"] or "{}")
+                except Exception:
+                    continue
+                if p.get("repair_id") == repair_id:
+                    cause = str(p.get("cause") or "")
+                    break
+            trow = conn.execute(
+                "SELECT tenant, last_failure_error FROM tasks WHERE id = ?",
+                (subject_id,),
+            ).fetchone()
+            if trow is not None:
+                tenant = trow["tenant"]
+                cause = cause or str(trow["last_failure_error"] or "")
+        sig = error_signature(cause) if cause else ""
+        now = int(time.time())
+        with write_txn(conn):
+            conn.execute(
+                "UPDATE task_lessons SET retired_at = ?, retired_by = ?, "
+                "retired_reason = 'superseded by a newer rule from the same repair' "
+                "WHERE source_task_id = ? AND created_by LIKE ? AND active = 0 "
+                "AND retired_at IS NULL",
+                (now, author or "repair-worker", repair_id,
+                 REPAIR_LESSON_CREATED_PREFIX + "%"),
+            )
+            cur = conn.execute(
+                "INSERT INTO task_lessons (source_task_id, tenant, scope, "
+                "applicability, lesson, evidence, error_signature, created_by, "
+                "created_at, active, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (
+                    repair_id, tenant,
+                    LESSON_SCOPE_TENANT if tenant else LESSON_SCOPE_GLOBAL,
+                    REPAIR_LESSON_APPLICABILITY, lesson[:LESSON_MAX_CHARS],
+                    json.dumps({"subject": subject_id, "cause": cause[:500]}),
+                    sig or None,
+                    REPAIR_LESSON_CREATED_PREFIX + (author or "repair-worker"),
+                    now, LESSON_STATE_CANDIDATE,
+                ),
+            )
+            lid = int(cur.lastrowid or 0)
+            _append_event(
+                conn, repair_id, "repair_lesson_recorded",
+                {"lesson_id": lid, "subject_id": subject_id, "keyed": bool(sig)},
+            )
+        return lid
+    except Exception:
+        return None
+
+
+def _activate_repair_lessons(
+    conn: sqlite3.Connection, task_id: str, verifier: Optional[str],
+) -> list:
+    """Subject passed independent verification: its repairs' rules go live.
+
+    Only verified lessons become binding (shared boot constraint 10); the
+    proof is this PASS. The existing eligibility gate still applies, so a
+    governance-shaped rule stays a candidate for an operator. Never raises.
+    """
+    activated = []
+    try:
+        ids = list(_repair_ids_for_subject(conn, task_id))
+        if not ids:
+            return []
+        ph = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT id, scope, applicability, lesson FROM task_lessons "
+            f"WHERE source_task_id IN ({ph}) AND created_by LIKE ? "
+            f"AND active = 0 AND retired_at IS NULL",
+            (*ids, REPAIR_LESSON_CREATED_PREFIX + "%"),
+        ).fetchall()
+        for r in rows:
+            # Scope is checked as tenant-level: an untenanted subject is shared
+            # infrastructure (no company data), and the rule is narrowed to the
+            # repair lane. The governance-language gate still applies.
+            ok, why = lesson_promotion_eligibility(
+                LESSON_SCOPE_TENANT, str(r["applicability"]), str(r["lesson"]),
+            )
+            with write_txn(conn):
+                if ok:
+                    conn.execute(
+                        "UPDATE task_lessons SET active = 1, state = ? WHERE id = ?",
+                        (LESSON_STATE_ACTIVE, int(r["id"])),
+                    )
+                    activated.append(int(r["id"]))
+                _append_event(
+                    conn, task_id,
+                    "lesson_promoted" if ok else "lesson_promotion_blocked",
+                    {"lesson_id": int(r["id"]), "reason": why,
+                     "source": "repair_rule_verified", "verifier": verifier},
+                )
+    except Exception:
+        pass
+    return activated
+
+
+def _matching_past_rules(conn: sqlite3.Connection, cause_text: str, limit: int = 3) -> list:
+    """Unretired rules whose error signature matches this failure. Never raises."""
+    try:
+        out = []
+        for m in lessons_for_error(conn, cause_text, limit=limit * 3):
+            row = conn.execute(
+                "SELECT retired_at FROM task_lessons WHERE id = ?", (int(m["id"]),)
+            ).fetchone()
+            if row is None or row["retired_at"] is not None:
+                continue
+            if lesson_rule_problem(m.get("lesson")):
+                continue
+            out.append(m)
+            if len(out) >= limit:
+                break
+        return out
+    except Exception:
+        return []
+
+
 def record_auto_repair(
     conn: sqlite3.Connection,
     task_id: str,
@@ -4721,8 +4891,13 @@ def record_auto_repair(
     change: str,
     check: str,
     author: Optional[str] = None,
+    lesson: Optional[str] = None,
 ) -> str:
     """Record what a repair actually did. ``task_id`` is the repair or its subject.
+
+    ``lesson`` is the prevention rule (When ..., do ..., because ...). The
+    gate stays red without one (2026-11-17); a rule that is only a status
+    line is refused here.
 
     This is what the repair card's gate reads: no recorded root cause, change
     and check means the gate stays red and the card cannot close.
@@ -4740,6 +4915,12 @@ def record_auto_repair(
     missing = [k for k, v in fields.items() if not v]
     if missing:
         raise ValueError(f"empty {', '.join(missing)}")
+    lesson_text = (lesson or "").strip()[:2000]
+    if lesson_text:
+        problem = lesson_rule_problem(lesson_text)
+        if problem:
+            raise ValueError(f"lesson refused ({problem}). {LESSON_RULE_HINT}")
+        fields["lesson"] = lesson_text
     with write_txn(conn):
         _append_event(
             conn, repair_id, AUTO_REPAIR_RECORDED_EVENT,
@@ -4748,8 +4929,11 @@ def record_auto_repair(
         add_comment(
             conn, repair_id, author or "repair-worker",
             f"Repair recorded.\nRoot cause: {fields['root_cause']}\n"
-            f"Change: {fields['change']}\nCheck: {fields['check']}",
+            f"Change: {fields['change']}\nCheck: {fields['check']}"
+            + (f"\nLesson: {lesson_text}" if lesson_text else ""),
         )
+    if lesson_text:
+        _record_repair_lesson(conn, repair_id, lesson_text, author)
     return repair_id
 
 
@@ -4789,6 +4973,13 @@ def auto_repair_gate(conn: sqlite3.Connection, subject_id: str) -> tuple:
             f"{repair_id}: no repair recorded yet. Fix it, then run: hermes "
             f"kanban repair-record {subject_id} --root-cause '...' "
             "--change '...' --check '...'"
+        )
+    if lesson_rule_problem(rec.get("lesson")):
+        return False, (
+            f"{repair_id}: no prevention rule recorded. Re-run hermes kanban "
+            f"repair-record {subject_id} with --lesson 'When <situation>, do "
+            "<action>, because <what went wrong>' so the fix teaches the next "
+            "attempt."
         )
     prev = _previous_recorded_change(conn, subject_id, repair_id)
     if prev and _norm_change(prev[1]) == _norm_change(rec["change"]):
@@ -5052,15 +5243,26 @@ def _open_auto_repair(
             f"{prev_change[1][:1000]}"
         )
     parts.append(evidence or cause_text)
+    past_rules = _matching_past_rules(conn, cause_text)
+    if past_rules:
+        parts.append(
+            "RULES FROM PAST FIXES OF THIS KIND (follow them, or say in the "
+            "repair record why they do not apply):\n" + "\n".join(
+                f"- #{m['id']}: {str(m['lesson'])[:600]}" for m in past_rules
+            )
+        )
     parts.append(f"Error fingerprint: {fingerprint}")
     parts.append(
         f"Repair attempt {attempt} for {subject_id} (attempt {attempt} of a "
         f"{_cap}-attempt cap for this error fingerprint). Find "
         "the root cause and fix it. When the fix is in place, record it: "
         f"hermes kanban repair-record {subject_id} --root-cause '<why it "
-        "failed>' --change '<what you changed>' --check '<how you checked "
-        f"it>'. This card's gate (hermes kanban repair-gate {subject_id}) "
-        "passes only once a root cause, change and check are recorded and "
+        "failed>' --change '<what you changed>' --check '<a check the "
+        "independent verifier can rerun itself>' --lesson 'When <situation>, "
+        "do <action>, because <what went wrong>'. The lesson is required: it "
+        "goes live once this fix passes verification and is shown to every "
+        f"later repair of the same error. This card's gate (hermes kanban repair-gate {subject_id}) "
+        "passes only once a root cause, change, check and lesson are recorded and "
         "the change differs from the previous repair's. When this card "
         f"closes, {subject_id} reruns for real and must pass its own check "
         "and independent verification; if it fails again a new repair card "
@@ -5133,6 +5335,7 @@ def _open_auto_repair(
                 "trigger": trigger,
                 "fingerprint": fingerprint,
                 "same_error_as_previous": same_error,
+                "matched_lessons": [int(m["id"]) for m in past_rules],
             },
         )
     return repair_id
@@ -15187,7 +15390,15 @@ def _record_error_lessons_on_resolution(
         offered = str(
             redact_review_value(payload.get(LESSON_EVIDENCE_KEY) or "")
         ).strip()
-        summary = str(redact_review_value(reason or "")).strip()
+        # 2026-11-17: without a real rule this wrote "Resolved in task X ...
+        # no summary recorded" rows that were all retired as status lines.
+        if lesson_rule_problem(offered):
+            _event(
+                "error_lesson_skipped",
+                {"reason": "no_rule_offered",
+                 "failed_verification_id": int(failed["id"])},
+            )
+            return recorded
         for criterion in fp["criteria"]:
             label = str(redact_review_value(criterion["label"]))
             sig = error_signature(label)
@@ -15200,12 +15411,9 @@ def _record_error_lessons_on_resolution(
             ).fetchone() is not None:
                 continue
             text = (
-                f"Resolved in task {task_id} after failed verification "
-                f"{int(failed['id'])} ({label}); passed verification by "
-                f"{verifier or 'unknown'}: {summary or 'no summary recorded'}"
+                f"{offered}\n(Source: {task_id} failed on {label}; fixed and "
+                f"passed verification by {verifier or 'unknown'}.)"
             )
-            if offered:
-                text += f"\nVerifier-offered lesson: {offered}"
             if len(text) > LESSON_MAX_CHARS:
                 text = text[: LESSON_MAX_CHARS - 3].rstrip() + "..."
             row = record_error_lesson(
@@ -15677,6 +15885,7 @@ def record_verification(
     if passed:
         # The verdict is committed above; only now is the source durably
         # VERIFIED, which is the state extract_lesson's gates require.
+        _activate_repair_lessons(conn, task_id, verifier)
         _extract_lesson_on_verify(
             conn,
             task_id,
