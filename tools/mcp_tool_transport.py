@@ -589,7 +589,12 @@ class MCPServerTransportMixin:
         @asynccontextmanager
         async def _owned_client_streams():  # the SDK skips cleanup when http_client is provided
             async with _build_client(**client_kwargs) as http_client:
-                async with _core.streamable_http_client(url, http_client=http_client) as streams:
+                # Per-server ``max_sse_event_size`` (bytes): some servers (Higgsfield) send a
+                # tools/list larger than the SDK's 1 MiB per-event default. Still bounded by the
+                # 10 MiB body cap above. Christopher 2026-11-26.
+                sse_cap = getattr(self, "_max_sse_event_size", None)
+                async with _core.streamable_http_client(url, http_client=http_client,
+                                                        **({"max_sse_event_size": sse_cap} if sse_cap else {})) as streams:
                     yield streams
         return _owned_client_streams()
 
@@ -614,6 +619,10 @@ class MCPServerTransportMixin:
         if not any(key.lower() == "mcp-protocol-version" for key in headers):
             headers["mcp-protocol-version"] = _core.LATEST_HANDSHAKE_VERSION
         connect_timeout = config.get("connect_timeout", _core._DEFAULT_CONNECT_TIMEOUT)
+        try:
+            self._max_sse_event_size = int(config["max_sse_event_size"]) if config.get("max_sse_event_size") else None
+        except (TypeError, ValueError):
+            self._max_sse_event_size = None
         common = (url, headers, connect_timeout, config.get("ssl_verify", True), _resolve_client_cert(self.name, config),
                   self._build_oauth_auth(url, config), bool(config.get("strict_redirect_headers")))
         if config.get("transport") == "sse":
