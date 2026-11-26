@@ -14665,6 +14665,31 @@ def block_task(
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
     event_payload_extra: Optional[dict] = None,
 ) -> bool:
+    """:func:`_block_task_core`, then carry an inherited approval decision.
+
+    Christopher 2026-11-26: approval carries from parent to child. A card that
+    blocks ``approval_required`` while a card above it (a parent, the subject
+    it repairs/verifies, or a card its title names) already has Christopher's
+    decision from the last :data:`APPROVAL_CARRY_WINDOW_S` takes that decision
+    instead of asking again, once per card (see :func:`_carry_approval`).
+    """
+    ok = _block_task_core(
+        conn, task_id, reason=reason, kind=kind,
+        expected_run_id=expected_run_id, event_payload_extra=event_payload_extra,
+    )
+    if ok and kind == "approval_required":
+        with contextlib.suppress(Exception):
+            inherited = _inherited_approval(conn, task_id)
+            if inherited is not None:
+                _carry_approval(conn, task_id, *inherited)
+    return ok
+
+
+def _block_task_core(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    event_payload_extra: Optional[dict] = None,
+) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
     re-kinded to ``needs_input`` (sticky) so ``recompute_ready`` cannot
@@ -17367,6 +17392,142 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
 
 
 def resolve_task_approval(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    decision: str,
+    actor: str = "Christopher",
+    source: str = "operator",
+) -> bool:
+    """:func:`_resolve_task_approval_one`, then carry the same decision down.
+
+    Christopher 2026-11-26: one decision, not one per card. Every card below
+    ``task_id`` still blocked ``approval_required`` (descendants, cards that
+    repair/verify it, cards whose title names it) gets the same decision,
+    recorded as ``approval_carried`` on each.
+    """
+    ok = _resolve_task_approval_one(
+        conn, task_id, decision=decision, actor=actor, source=source,
+    )
+    if ok:
+        choice = (decision or "").strip().lower()
+        for child in _approval_carry_targets(conn, task_id):
+            with contextlib.suppress(Exception):
+                _carry_approval(conn, child, choice, task_id, actor)
+    return ok
+
+
+APPROVAL_CARRIED_EVENT = "approval_carried"
+APPROVAL_CARRY_WINDOW_S = 7 * 86400
+_TASK_ID_IN_TEXT = re.compile(r"\bt_[0-9a-f]{8}\b")
+
+
+def _approval_carry_targets(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """Cards below ``task_id`` blocked on ``approval_required`` (bounded walk)."""
+    below: list[str] = []
+    seen = {task_id}
+    frontier = [task_id]
+    while frontier and len(seen) < 500:
+        nxt: list[str] = []
+        for tid in frontier:
+            rows = conn.execute(
+                "SELECT child_id AS id FROM task_links WHERE parent_id = ? "
+                "UNION SELECT from_task_id AS id FROM task_relations "
+                "WHERE to_task_id = ? AND relation IN (?, ?)",
+                (tid, tid, RELATION_REPAIRS, RELATION_VERIFIES),
+            ).fetchall()
+            for r in rows:
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    nxt.append(r["id"])
+        below.extend(nxt)
+        frontier = nxt
+    named = conn.execute(
+        "SELECT id FROM tasks WHERE id != ? AND title LIKE ? "
+        "AND status = 'blocked' AND block_kind = 'approval_required'",
+        (task_id, f"%{task_id}%"),
+    ).fetchall()
+    below.extend(r["id"] for r in named if r["id"] not in seen)
+    if not below:
+        return []
+    marks = ",".join("?" * len(below))
+    return [
+        r["id"] for r in conn.execute(
+            f"SELECT id FROM tasks WHERE id IN ({marks}) AND status = 'blocked' "
+            "AND block_kind = 'approval_required' ORDER BY created_at",
+            below,
+        ).fetchall()
+    ]
+
+
+def _approval_sources(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """Cards above ``task_id`` whose decision it may inherit (bounded walk)."""
+    seen = {task_id}
+    frontier = [task_id]
+    while frontier and len(seen) < 500:
+        nxt: list[str] = []
+        for tid in frontier:
+            rows = conn.execute(
+                "SELECT parent_id AS id FROM task_links WHERE child_id = ? "
+                "UNION SELECT to_task_id AS id FROM task_relations "
+                "WHERE from_task_id = ? AND relation IN (?, ?)",
+                (tid, tid, RELATION_REPAIRS, RELATION_VERIFIES),
+            ).fetchall()
+            for r in rows:
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    nxt.append(r["id"])
+        frontier = nxt
+    row = conn.execute("SELECT title FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    for named in _TASK_ID_IN_TEXT.findall((row["title"] if row else "") or ""):
+        seen.add(named)
+    seen.discard(task_id)
+    return sorted(seen)
+
+
+def _inherited_approval(conn: sqlite3.Connection, task_id: str):
+    """(decision, from_task_id, actor) of the newest recent decision above, or None."""
+    sources = _approval_sources(conn, task_id)
+    if not sources:
+        return None
+    marks = ",".join("?" * len(sources))
+    row = conn.execute(
+        f"SELECT task_id, kind, payload FROM task_events WHERE task_id IN ({marks}) "
+        "AND kind IN ('approval_granted', 'approval_denied') AND created_at >= ? "
+        "ORDER BY id DESC LIMIT 1",
+        (*sources, int(time.time()) - APPROVAL_CARRY_WINDOW_S),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        actor = (json.loads(row["payload"] or "{}") or {}).get("actor") or "Christopher"
+    except Exception:
+        actor = "Christopher"
+    decision = "approve" if row["kind"] == "approval_granted" else "deny"
+    return decision, row["task_id"], actor
+
+
+def _carry_approval(
+    conn: sqlite3.Connection, task_id: str, decision: str, from_task_id: str, actor: str,
+) -> bool:
+    """Apply ``from_task_id``'s decision to ``task_id`` once; never twice per card."""
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? LIMIT 1",
+        (task_id, APPROVAL_CARRIED_EVENT),
+    ).fetchone():
+        return False
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, APPROVAL_CARRIED_EVENT,
+            {"from_task_id": from_task_id, "decision": decision, "actor": actor},
+        )
+    return resolve_task_approval(
+        conn, task_id, decision=decision, actor=actor,
+        source=f"carried from {from_task_id}",
+    )
+
+
+def _resolve_task_approval_one(
     conn: sqlite3.Connection,
     task_id: str,
     *,
