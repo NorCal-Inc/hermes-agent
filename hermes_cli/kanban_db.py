@@ -7786,10 +7786,45 @@ def repeated_error_limit() -> int:
         return REPEATED_ERROR_LIMIT_DEFAULT
 
 
+def _repair_change_cutoff(conn: sqlite3.Connection, members) -> int:
+    """completed_at of the newest DONE repair in the lineage that recorded a
+    change, else 0.
+
+    Christopher 2026-11-26 (t_14d0d122/t_fac7f470): the brake asks "did the
+    fix work?". Failures from before a completed repair with a recorded change
+    are evidence against the OLD approach, so they must not re-block the
+    subject the moment that repair resumes it -- otherwise no repair is ever
+    exercised. Failures after the repair still count, so a wrong fix is still
+    caught at the same limit. The objective attempt budget is unaffected.
+    Runs in the same second as the repair completion still count (>=), so a
+    tie errs toward blocking, never toward a free retry.
+    """
+    ids = sorted(members)
+    cutoff = 0
+    for i in range(0, len(ids), _LINEAGE_SQL_CHUNK):
+        batch = ids[i:i + _LINEAGE_SQL_CHUNK]
+        marks = ",".join("?" * len(batch))
+        for r in conn.execute(
+            "SELECT t.id AS id, t.completed_at AS completed_at "
+            "FROM task_relations rel JOIN tasks t ON t.id = rel.from_task_id "
+            f"WHERE rel.to_task_id IN ({marks}) AND rel.relation = ? "
+            "AND t.status = 'done' AND t.completed_at IS NOT NULL",
+            (*batch, RELATION_REPAIRS),
+        ).fetchall():
+            done_at = int(r["completed_at"] or 0)
+            if done_at <= cutoff:
+                continue
+            rec = _latest_repair_record(conn, str(r["id"]))
+            if rec and (rec.get("change") or "").strip():
+                cutoff = done_at
+    return cutoff
+
+
 def objective_error_recurrences(
     conn: sqlite3.Connection, task_id: str, signature: str
 ) -> int:
-    """How many runs in this objective's lineage failed with this signature.
+    """How many runs in this objective's lineage failed with this signature
+    since the newest completed repair that recorded a change.
 
     Counts ``task_runs.error`` rows, which are append-only. The existing
     counters (``consecutive_failures``, ``review_reopened``) are cleared on
@@ -7800,6 +7835,7 @@ def objective_error_recurrences(
         return 0
     root = _objective_lineage_root(conn, task_id)
     members = sorted(_objective_lineage_members(conn, root))
+    cutoff = _repair_change_cutoff(conn, members)
     hits = 0
     for i in range(0, len(members), _LINEAGE_SQL_CHUNK):
         batch = members[i:i + _LINEAGE_SQL_CHUNK]
@@ -7808,8 +7844,9 @@ def objective_error_recurrences(
         for row in conn.execute(
             f"SELECT error FROM task_runs WHERE task_id IN ({marks}) "
             "AND error IS NOT NULL AND error != '' "
-            f"AND outcome IN ({outcome_marks})",
-            tuple(batch) + tuple(sorted(IMPLEMENTATION_FAILURE_OUTCOMES)),
+            f"AND outcome IN ({outcome_marks}) AND started_at >= ?",
+            tuple(batch) + tuple(sorted(IMPLEMENTATION_FAILURE_OUTCOMES))
+            + (cutoff,),
         ):
             if error_signature(row["error"]) == signature:
                 hits += 1

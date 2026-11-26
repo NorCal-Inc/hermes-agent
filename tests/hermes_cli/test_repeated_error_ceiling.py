@@ -257,3 +257,69 @@ class TestInfrastructureFailuresAreNotCharged:
             self._run(conn, tid, "rate_limited", self.RATE)
             self._run(conn, tid, "crashed", SAME.format(n=i))
         assert kb.repeated_error_ceiling_reached(conn, tid)[0] is True
+
+
+class TestACompletedRepairResetsTheCount:
+    """2026-11-26 (t_14d0d122): failures from before a completed repair that
+    recorded a change must not re-block the subject when the repair resumes
+    it; failures after the repair still count."""
+
+    def _repair(self, conn, subject, *, change="switched to the right host",
+                done=True, at=None):
+        rid = kb.create_task(conn, title="Repair: x", assignee="worker")
+        with kb.write_txn(conn):
+            conn.execute(
+                "INSERT INTO task_relations (from_task_id, to_task_id, relation,"
+                " created_at) VALUES (?, ?, ?, ?)",
+                (rid, subject, kb.RELATION_REPAIRS, int(at or 0)),
+            )
+            if change:
+                kb._append_event(conn, rid, kb.AUTO_REPAIR_RECORDED_EVENT,
+                                 {"root_cause": "r", "change": change,
+                                  "check": "c"})
+            if done:
+                conn.execute(
+                    "UPDATE tasks SET status='done', completed_at=? WHERE id=?",
+                    (int(at), rid),
+                )
+        return rid
+
+    def _fail_n(self, conn, tid, n, at, monkeypatch):
+        with monkeypatch.context() as m:
+            m.setattr(kb.time, "time", lambda: float(at))
+            for i in range(n):
+                _failed_run(conn, tid, SAME.format(n=i))
+
+    def test_old_failures_do_not_count_after_a_completed_repair(self, conn, monkeypatch):
+        tid = _ready_task(conn)
+        self._fail_n(conn, tid, kb.repeated_error_limit(), 1000, monkeypatch)
+        self._repair(conn, tid, at=2000)
+        reached, _s, count, _l, _r = kb.repeated_error_ceiling_reached(conn, tid)
+        assert (reached, count) == (False, 0)
+        assert kb.claim_task(conn, tid) is not None
+
+    def test_the_same_error_after_the_repair_still_trips_the_brake(self, conn, monkeypatch):
+        tid = _ready_task(conn)
+        self._fail_n(conn, tid, kb.repeated_error_limit(), 1000, monkeypatch)
+        self._repair(conn, tid, at=2000)
+        self._fail_n(conn, tid, kb.repeated_error_limit(), 3000, monkeypatch)
+        assert kb.repeated_error_ceiling_reached(conn, tid)[0] is True
+        assert kb.claim_task(conn, tid) is None
+
+    def test_a_repair_without_a_recorded_change_does_not_reset(self, conn, monkeypatch):
+        tid = _ready_task(conn)
+        self._fail_n(conn, tid, kb.repeated_error_limit(), 1000, monkeypatch)
+        self._repair(conn, tid, change="", at=2000)
+        assert kb.repeated_error_ceiling_reached(conn, tid)[0] is True
+
+    def test_an_open_repair_does_not_reset(self, conn, monkeypatch):
+        tid = _ready_task(conn)
+        self._fail_n(conn, tid, kb.repeated_error_limit(), 1000, monkeypatch)
+        self._repair(conn, tid, done=False, at=2000)
+        assert kb.repeated_error_ceiling_reached(conn, tid)[0] is True
+
+    def test_the_attempt_budget_still_counts_old_runs(self, conn, monkeypatch):
+        tid = _ready_task(conn)
+        self._fail_n(conn, tid, 3, 1000, monkeypatch)
+        self._repair(conn, tid, at=2000)
+        assert kb.gauntlet_objective_attempts(conn, tid) >= 3
