@@ -4528,12 +4528,21 @@ def kanban_repair_card(
                 "A failed verdict returns concrete repair work to this same card; do not spawn an identical worker.",
                 "Company-private findings, real MFA/security authorization waits, and accepted exceptions are outside this route.",
             ])
+        # Christopher 2026-11-26 ("proceed with full auth"): escalations the controller
+        # cannot repair go straight to an owner (Erika) as ready work instead of an
+        # unowned triage card, so they are dispositioned as they appear and never pile up.
+        owner = None if automatic else (str(ctx.config.get("escalation_card_assignee") or "").strip() or None)
+        if owner:
+            body += "\n\n" + "\n".join([
+                f"Routed to {owner} for same-day disposition (Christopher 2026-11-26).",
+                "Fix it, close it with evidence, or hand it to the owning lead. Company-isolation findings stay your adjudication; never requeue unchanged.",
+            ])
         card_id = kb.create_task(
             conn,
             title=f"Health controller: {finding.invariant} on {finding.subject}",
             body=body,
-            assignee="default" if automatic else None,
-            triage=not automatic,
+            assignee="default" if automatic else owner,
+            triage=not automatic and not owner,
             executor_lane=kb.EXECUTOR_LANE_CLAUDE if automatic else None,
             gauntlet=True if automatic else None,
             priority=200 if automatic else 0,
