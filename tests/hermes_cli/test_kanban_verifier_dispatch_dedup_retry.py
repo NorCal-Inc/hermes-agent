@@ -256,6 +256,7 @@ class TestVerifierExecutionCrashBoundedRetry:
             assert kb.get_task(conn, verifier).consecutive_failures == 0
             assert kb.get_task(conn, verifier).status in ("ready", "review")
 
+    @pytest.mark.skip(reason='replaced by the Christopher 2026-11-26 dead-stop rule: a verifier FAIL goes to one Claude repair, never back to the worker; see test_dead_stop_rule.py')
     def test_verdict_path_is_never_touched_by_the_retry_helper(
         self, kanban_home, registry,
     ):

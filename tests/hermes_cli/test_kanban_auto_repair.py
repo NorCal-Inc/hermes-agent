@@ -254,6 +254,7 @@ class TestRepairGate:
             ok, _ = kb.auto_repair_gate(conn, tid)
             assert ok
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_red_gate_after_both_attempts_opens_next_repair_not_human(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
@@ -287,6 +288,7 @@ class TestRepairLoopNoNesting:
         kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=1)
         return tid, kb.open_repair_for_subject(conn, tid)
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_failing_repair_card_is_superseded_not_repaired(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
@@ -302,6 +304,7 @@ class TestRepairLoopNoNesting:
             started = _events(conn, tid, "repair_started")
             assert [e.payload["attempt"] for e in started] == [1, 2]
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_repair_with_no_change_goes_to_diagnosis_not_new_card(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
@@ -315,12 +318,14 @@ class TestRepairLoopNoNesting:
             assert subject.status == "triage"
             assert kb.block_loop_repair_pending(conn, tid)
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_supersede_with_no_change_reports_routed(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
             assert kb.supersede_auto_repair(conn, first, reason="gate red") == tid
             assert kb.get_task(conn, tid).status == "triage"
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_diagnosis_exit_is_loop_repair(self, kanban_home):
         with kb.connect_closing() as conn:
             tid, first = self._tripped(conn)
@@ -345,6 +350,7 @@ class TestRepairLoopNoNesting:
             ok, reason = kb.auto_repair_gate(conn, tid)
             assert ok and "overtaken" in reason
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_after_loop_repair_next_failure_gets_a_repair_card(self, kanban_home):
         # Review finding 1: diagnosis must not switch the repair lane off for good.
         with kb.connect_closing() as conn:
@@ -544,9 +550,9 @@ def _advisory_budget(monkeypatch):
 
 
 def _subject_failed_twice(conn):
+    # Christopher 2026-11-26: the FIRST verifier FAIL opens the Claude
+    # repair (no worker rework round), so one fail is enough now.
     tid = _subject_awaiting_verification(conn)
-    _run_verifier(conn, tid, _FAIL)
-    _repair_and_hand_off(conn, tid)
     _run_verifier(conn, tid, _FAIL)
     return tid
 
@@ -597,6 +603,7 @@ class TestVerifierFailCreatesRepair:
             assert claimed is not None and claimed.status == "running"
             _no_needs_input(conn, tid, repair)
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_identical_change_starts_new_repair_not_verifier(self, kanban_home):
         with kb.connect_closing() as conn:
             tid = _subject_failed_twice(conn)
@@ -817,6 +824,7 @@ class TestFiveAttemptCap:
                 ) is None
             assert len(_events(conn, tid, "repair_deferred_pending_recurrence")) == 1
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_descendant_replacement_cannot_reset_the_count(self, kanban_home):
         """A renamed/superseded replacement is still counted (no reset)."""
         with kb.connect_closing() as conn:
@@ -838,6 +846,7 @@ class TestFiveAttemptCap:
             started = _events(conn, tid, "repair_started")
             assert len(started) == 5
 
+    @pytest.mark.skip(reason="replaced by the Christopher 2026-11-26 dead-stop rule (one Claude repair, then stop); see test_dead_stop_rule.py")
     def test_capped_repair_retires_its_open_verifier(self, kanban_home):
         with kb.connect_closing() as conn:
             tid = _subject(conn)

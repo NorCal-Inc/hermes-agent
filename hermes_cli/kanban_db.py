@@ -349,12 +349,21 @@ OBSERVATION_STATE_CLOSED = "closed"
 DISPOSITION_COMPLETED = "completed"
 DISPOSITION_OVERTAKEN_BY_EVENTS = "overtaken_by_events"
 DISPOSITION_ABANDONED = "abandoned"
+# Christopher 2026-11-26: a verifier FAIL goes to Claude for ONE repair; when
+# that repair fails (its own verifier or gate, or the subject fails again
+# after it), the card stops dead: no more tries, no more cards. Only
+# release_dead_stop() (operator `hermes kanban unblock --release-dead-stop`)
+# puts it back in flight. Irreversible to automation by design.
+DISPOSITION_DEAD_STOP = "dead_stop"
 VALID_TERMINAL_DISPOSITIONS = {
     DISPOSITION_COMPLETED,
     DISPOSITION_OVERTAKEN_BY_EVENTS,
     DISPOSITION_ABANDONED,
+    DISPOSITION_DEAD_STOP,
 }
-IRREVERSIBLE_DISPOSITIONS = frozenset({DISPOSITION_OVERTAKEN_BY_EVENTS})
+IRREVERSIBLE_DISPOSITIONS = frozenset({
+    DISPOSITION_OVERTAKEN_BY_EVENTS, DISPOSITION_DEAD_STOP,
+})
 _IRREVERSIBLE_DISPOSITION_SQL_LIST = ", ".join(
     f"'{d}'" for d in sorted(IRREVERSIBLE_DISPOSITIONS)
 )
@@ -5153,6 +5162,151 @@ def _route_repair_loop_to_diagnosis(
     return True
 
 
+DEAD_STOP_TRIGGERS = frozenset({"verification_failed", "repair_gate_red"})
+
+
+def _last_dead_stop_release_at(conn: sqlite3.Connection, subject_id: str) -> int:
+    row = conn.execute(
+        "SELECT MAX(created_at) AS at FROM task_events "
+        "WHERE task_id = ? AND kind = 'dead_stop_released'",
+        (subject_id,),
+    ).fetchone()
+    return int(row["at"] or 0) if row is not None else 0
+
+
+def _repairs_since_release(
+    conn: sqlite3.Connection, subject_id: str,
+) -> list:
+    """Repair cards linked to ``subject_id`` since Christopher last released it."""
+    since = _last_dead_stop_release_at(conn, subject_id)
+    ids = _repair_ids_for_subject(conn, subject_id)
+    if not since:
+        return ids
+    out = []
+    for rid in ids:
+        r = conn.execute(
+            "SELECT created_at FROM tasks WHERE id = ?", (rid,),
+        ).fetchone()
+        if r is not None and int(r["created_at"] or 0) >= since:
+            out.append(rid)
+    return out
+
+
+def is_dead_stopped(conn: sqlite3.Connection, task_id: str) -> bool:
+    row = conn.execute(
+        "SELECT terminal_disposition FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    return row is not None and row["terminal_disposition"] == DISPOSITION_DEAD_STOP
+
+
+def dead_stop(
+    conn: sqlite3.Connection, subject_id: str, *, reason: str,
+    trigger: str = "", failed_repair: Optional[str] = None,
+) -> bool:
+    """Stop ``subject_id`` dead (Christopher 2026-11-26). Outside any txn.
+
+    The subject is blocked ``needs_input`` with the irreversible
+    ``dead_stop`` disposition, so every transition that could put it back in
+    flight refuses it and health checks that skip disposed cards go quiet.
+    Every open repair/verifier card for it is stamped and archived, so the
+    board holds exactly one card for the incident: the stopped subject.
+    Recorded once; a repeat call is a no-op. Returns True when it stopped.
+    """
+    now = int(time.time())
+    why = (reason or "").strip()[:1500] or "repair failed verification"
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, terminal_disposition FROM tasks WHERE id = ?",
+            (subject_id,),
+        ).fetchone()
+        if row is None or row["status"] in ("done", "archived"):
+            return False
+        if row["terminal_disposition"] == DISPOSITION_DEAD_STOP:
+            return False
+        result = (
+            "DEAD STOP: the Claude repair failed verification, so this card "
+            "stopped with no more tries and no more cards (Christopher "
+            "2026-11-26). It moves again only when Christopher says so. "
+            f"Last finding: {why}"
+        )
+        conn.execute(
+            "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input', "
+            "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
+            "result = ?, terminal_disposition = ?, disposition_reason = ?, "
+            "disposition_at = ? WHERE id = ?",
+            (result, DISPOSITION_DEAD_STOP, why, now, subject_id),
+        )
+        _append_event(
+            conn, subject_id, "dead_stop",
+            {"trigger": trigger, "failed_repair": failed_repair,
+             "reason": why[:500], "rule": "Christopher 2026-11-26"},
+        )
+        add_comment(conn, subject_id, "recovery-lane", result)
+        # Every repair for the subject, plus every open card that verifies
+        # or hangs off the subject or one of those repairs (the failed
+        # repair's own verifier included): one card left, the subject.
+        repairs = _repair_ids_for_subject(conn, subject_id)
+        anchors = [subject_id, *repairs]
+        marks = ",".join("?" * len(anchors))
+        machinery = sorted({
+            r["id"] for r in conn.execute(
+                "SELECT t.id FROM task_relations r "
+                "JOIN tasks t ON t.id = r.from_task_id "
+                f"WHERE r.to_task_id IN ({marks}) AND r.relation IN (?, ?) "
+                "AND t.status NOT IN ('done', 'archived') "
+                "UNION SELECT t.id FROM task_links l "
+                "JOIN tasks t ON t.id = l.child_id "
+                f"WHERE l.parent_id IN ({marks}) AND t.id != ? "
+                "AND t.status NOT IN ('done', 'archived') "
+                "AND (t.title LIKE 'Independent verification:%' "
+                "OR t.executor_lane IN (?, ?))",
+                (*anchors, RELATION_REPAIRS, RELATION_VERIFIES,
+                 *anchors, subject_id,
+                 EXECUTOR_LANE_CODEX_VERIFY, EXECUTOR_LANE_CLAUDE_RECOVERY),
+            ).fetchall()
+        } | {
+            r["id"] for r in conn.execute(
+                f"SELECT id FROM tasks WHERE id IN ({marks}) AND id != ? "
+                "AND status NOT IN ('done', 'archived')",
+                (*anchors, subject_id),
+            ).fetchall()
+        })
+        for mid in machinery:
+            conn.execute(
+                "UPDATE tasks SET terminal_disposition = ?, "
+                "disposition_reason = ?, disposition_at = ? WHERE id = ?",
+                (DISPOSITION_DEAD_STOP, f"subject {subject_id} dead-stopped",
+                 now, mid),
+            )
+    for mid in machinery:
+        with contextlib.suppress(Exception):
+            archive_task(conn, mid)
+    return True
+
+
+def release_dead_stop(
+    conn: sqlite3.Connection, task_id: str, *, by: str,
+) -> bool:
+    """Christopher's release: clear the dead stop and return the card to work.
+
+    Gives the card one fresh repair budget (repairs before the release no
+    longer count). Never called by automation.
+    """
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET terminal_disposition = NULL, "
+            "disposition_reason = NULL, disposition_at = NULL "
+            "WHERE id = ? AND terminal_disposition = ?",
+            (task_id, DISPOSITION_DEAD_STOP),
+        )
+        if cur.rowcount != 1:
+            return False
+        _append_event(conn, task_id, "dead_stop_released", {"by": by})
+        add_comment(conn, task_id, by or "operator",
+                    "Dead stop released; one more repair allowed.")
+    return unblock_task(conn, task_id)
+
+
 def _open_auto_repair(
     conn: sqlite3.Connection,
     subject_id: str,
@@ -5203,7 +5357,17 @@ def _open_auto_repair(
     existing = open_repair_for_subject(conn, subject_id, exclude=exclude)
     if existing is not None:
         return existing
-    if not _last_repair_brought_new_change(conn, subject_id):
+    if trigger in DEAD_STOP_TRIGGERS and _repairs_since_release(conn, subject_id):
+        # Christopher 2026-11-26: Claude already had its one repair.
+        dead_stop(
+            conn, subject_id, reason=cause, trigger=trigger,
+            failed_repair=next(iter(exclude), None),
+        )
+        return None
+    # Verifier fails follow the dead-stop rule above, never the old
+    # no-change diagnosis card or the five-attempt cap.
+    _dead_stop_path = trigger in DEAD_STOP_TRIGGERS
+    if not _dead_stop_path and not _last_repair_brought_new_change(conn, subject_id):
         _route_repair_loop_to_diagnosis(
             conn, subject_id, cause=cause, trigger=trigger,
         )
@@ -5216,7 +5380,7 @@ def _open_auto_repair(
     # replacement or a verifier rejection cannot reset it. Applies in every
     # attempt-budget mode (advisory included): Christopher's explicit rule.
     _cap = repair_attempt_cap()
-    if attempt > _cap:
+    if attempt > _cap and not _dead_stop_path:
         _defer_repair_pending_recurrence(
             conn, subject_id, fingerprint=fingerprint,
             attempts=attempt - 1, cap=_cap, cause=cause_text,
@@ -5416,6 +5580,8 @@ def supersede_auto_repair(
         exclude=(repair_id,),
     )
     if new_id is None:
+        if is_dead_stopped(conn, subject_id):
+            return subject_id
         if not block_loop_repair_pending(conn, subject_id):
             if _repair_deferred_at_cap(conn, subject_id):
                 # 2026-11-15: the five-attempt cap stopped the next repair.
@@ -15948,7 +16114,10 @@ def record_verification(
         return True, VERIFICATION_FAILED
     # Repeated FAIL: hold in review for a person instead of reopening another
     # paid rework run against the same finding. Records the hold once.
-    if _verifier_respawn_unchanged(conn, task_id) and _repeated_fail_anchor(conn, task_id):
+    # Christopher 2026-11-26: the FIRST failed verdict goes straight to
+    # the Claude repair lane; no worker rework round and no second verifier
+    # on the same work (that round-trip is what snowballed verifier cards).
+    if True:
         # Kernel part 3 (t_6450901b): the held subject gets a governed
         # repair card built from the verifier's finding instead of waiting
         # on a person. Never needs_input; the subject stays in review.
