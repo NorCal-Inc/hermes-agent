@@ -708,30 +708,24 @@ class TestNoRepairAgainstTerminalSubject:
     def test_supersede_auto_repair_also_refuses_terminal_subject(self, kanban_home):
         """Same guard applies via the supersede path (repeated gate-red repair)."""
         with kb.connect_closing() as conn:
-            tid = _running_task(conn)
+            tid = _subject(conn)
             repair_id = kb._open_auto_repair(
                 conn, tid, cause="boom", trigger="verification_failed",
             )
             assert repair_id is not None
 
-            # Force the subject into 'blocked' so reconcile_overtaken_by_events
-            # (which refuses 'running') will accept it, mirroring how the
-            # live incident card reached OVERTAKEN_BY_EVENTS.
-            assert kb.block_task(
-                conn, tid, reason="obsolete", kind="needs_input",
-            )
-            ok, reason = kb.reconcile_overtaken_by_events(
-                conn, tid, actor="erika", reason="superseded",
-                evidence="superseded by a later decision",
-            )
-            assert ok, reason
+            # The repair gates the subject, so it cannot be blocked first;
+            # archive it directly, as the live incident subject ended up.
+            kb.archive_task(conn, tid)
 
             result = kb.supersede_auto_repair(
                 conn, repair_id, reason="gate still red",
             )
-            # Neither a new repair id nor a diagnosis routing -- the subject
-            # is terminal, so the superseding attempt yields nothing to do.
-            assert result is None
+            # No new repair: the subject is terminal. Christopher 2026-11-26:
+            # the old repair retires as moot instead of parking for a human.
+            assert result == tid
+            assert kb.get_task(conn, repair_id).status == "archived"
+            assert _events(conn, repair_id, "repair_moot")
 
 
 # ---------------------------------------------------------------------------

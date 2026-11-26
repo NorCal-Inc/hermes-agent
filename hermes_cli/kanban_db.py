@@ -5569,6 +5569,23 @@ def supersede_auto_repair(
     if not targets:
         return None
     subject_id = targets[0]
+    subj = conn.execute(
+        "SELECT status FROM tasks WHERE id = ?", (subject_id,),
+    ).fetchone()
+    if subj is None or subj["status"] in ("archived", "done"):
+        # Christopher 2026-11-26: a repair whose subject is already closed has
+        # nothing left to fix. Retire it as moot instead of parking it for a
+        # human ("subject is archived; nothing to resume") or opening another.
+        with contextlib.suppress(Exception):
+            unlink_tasks(conn, repair_id, subject_id)
+        with write_txn(conn):
+            _append_event(
+                conn, repair_id, "repair_moot",
+                {"subject_id": subject_id,
+                 "subject_status": subj["status"] if subj else None},
+            )
+        archive_task(conn, repair_id)
+        return subject_id
     new_id = _open_auto_repair(
         conn, subject_id,
         cause=(
