@@ -355,14 +355,19 @@ DISPOSITION_ABANDONED = "abandoned"
 # release_dead_stop() (operator `hermes kanban unblock --release-dead-stop`)
 # puts it back in flight. Irreversible to automation by design.
 DISPOSITION_DEAD_STOP = "dead_stop"
+# Christopher 2026-11-26: the owner says it is resolved -> it closes. No
+# verifier, repair or re-ask; his words are the record (owner_resolve()).
+DISPOSITION_OWNER_RESOLVED = "owner_resolved"
 VALID_TERMINAL_DISPOSITIONS = {
     DISPOSITION_COMPLETED,
     DISPOSITION_OVERTAKEN_BY_EVENTS,
     DISPOSITION_ABANDONED,
     DISPOSITION_DEAD_STOP,
+    DISPOSITION_OWNER_RESOLVED,
 }
 IRREVERSIBLE_DISPOSITIONS = frozenset({
     DISPOSITION_OVERTAKEN_BY_EVENTS, DISPOSITION_DEAD_STOP,
+    DISPOSITION_OWNER_RESOLVED,
 })
 _IRREVERSIBLE_DISPOSITION_SQL_LIST = ", ".join(
     f"'{d}'" for d in sorted(IRREVERSIBLE_DISPOSITIONS)
@@ -18208,6 +18213,112 @@ def reconcile_overtaken_by_events(
         conn, task_id, status="archived", phase="overtaken_by_events",
         run_id=run_id,
     )
+    return True, None
+
+
+OWNER_RESOLVED_EVENT = "owner_resolved"
+
+
+def owner_resolve(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    confirmed_by: str,
+    note: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[bool, Optional[str]]:
+    """Close a card because its owner confirmed it is resolved (Christopher 2026-11-26).
+
+    The board had no way to take "that's done" from Christopher: executors
+    may not self-complete and a needs_input card waits for a verifier or a
+    repair that has nothing to check. This records his confirmation and
+    closes the card: ``archived`` with the irreversible ``owner_resolved``
+    disposition, his words in ``disposition_reason``, one comment and one
+    ``owner_resolved`` event. Open repair/verifier cards for it are archived
+    too, so the incident leaves no machinery behind. ``result`` and
+    ``completed_at`` stay untouched: no executor claims the work.
+
+    Refused (nothing written) from automation (a governed run, a live
+    execution in the caller's ancestry), for an automation identity, without
+    ``confirmed_by`` and ``note``, and for a ``running``/``done`` card.
+    """
+    environ: Mapping[str, str] = os.environ if env is None else env
+    who = (confirmed_by or "").strip()
+    words = (note or "").strip()
+    if not who:
+        return False, "confirmed_by is required (who confirmed it is resolved)"
+    if not words:
+        return False, "note is required (the owner's confirmation, in his words)"
+    if _automation_identity(who):
+        return False, f"{who!r} is an automation identity, not the owner"
+    context = _governed_grant_context(conn, environ)
+    if context is not None:
+        return False, f"automation cannot owner-resolve a card: {context}"
+    row = conn.execute(
+        "SELECT status, terminal_disposition FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None:
+        return False, f"task {task_id} not found"
+    prior = row["status"]
+    if prior == "running":
+        return False, f"task {task_id} is running; stop or reclaim the worker first"
+    if prior in ("done", "archived"):
+        return False, f"task {task_id} is already {prior}"
+    disp = row["terminal_disposition"]
+    if disp in IRREVERSIBLE_DISPOSITIONS and disp != DISPOSITION_DEAD_STOP:
+        # A dead stop waits for exactly this owner decision; the others are final.
+        return False, f"task {task_id} already has terminal disposition {disp!r}"
+    now = int(time.time())
+    with write_txn(conn):
+        run_id = _end_run(
+            conn, task_id, outcome="reclaimed", status="reclaimed",
+            summary=f"closed: resolved, confirmed by owner {who}",
+        )
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'archived', terminal_disposition = ?, "
+            "disposition_reason = ?, disposition_at = ?, claim_lock = NULL, "
+            "claim_expires = NULL, worker_pid = NULL "
+            "WHERE id = ? AND status = ? AND terminal_disposition IS ?",
+            (DISPOSITION_OWNER_RESOLVED,
+             f"Resolved, confirmed by owner {who}: {words}"[:4000],
+             now, task_id, prior, disp),
+        )
+        if cur.rowcount != 1:
+            return False, f"task {task_id} changed state or is already disposed"
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (task_id, who, f"RESOLVED - confirmed by owner {who}.\n\n{words}", now),
+        )
+        _append_event(
+            conn, task_id, OWNER_RESOLVED_EVENT,
+            {"confirmed_by": who, "note": words[:2000], "prior_status": prior},
+            run_id=run_id,
+        )
+        machinery = [
+            r["id"] for r in conn.execute(
+                "SELECT DISTINCT t.id FROM task_relations r "
+                "JOIN tasks t ON t.id = r.from_task_id "
+                "WHERE r.to_task_id = ? AND r.relation IN (?, ?) "
+                "AND t.status NOT IN ('done', 'archived', 'running')",
+                (task_id, RELATION_REPAIRS, RELATION_VERIFIES),
+            ).fetchall()
+        ]
+        for mid in machinery:
+            _append_event(
+                conn, mid, "retired_owner_resolved",
+                {"subject_id": task_id, "confirmed_by": who},
+            )
+    for mid in machinery:
+        with contextlib.suppress(Exception):
+            unlink_tasks(conn, mid, task_id)
+        with contextlib.suppress(Exception):
+            archive_task(conn, mid)
+    recompute_ready(conn)
+    with contextlib.suppress(Exception):
+        _sync_production_ledger(
+            conn, task_id, status="archived", phase="owner_resolved", run_id=run_id,
+        )
     return True, None
 
 

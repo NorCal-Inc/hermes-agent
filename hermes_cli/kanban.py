@@ -537,6 +537,22 @@ def _add_norcal_commands(kanban_parser: argparse.ArgumentParser) -> None:
         help="Emit machine-readable JSON result",
     )
 
+    p_owner = sub.add_parser(
+        "owner-resolve",
+        help="Close a card because its owner confirmed it is resolved",
+        description=(
+            "Christopher 2026-11-26: records the owner's confirmation and "
+            "closes the card (archived, disposition owner_resolved). No "
+            "verifier or repair follows; open repair/verifier cards for it "
+            "are archived. Refused inside any card run."
+        ),
+    )
+    p_owner.add_argument("task_id")
+    p_owner.add_argument("--by", dest="confirmed_by", default="Christopher",
+                         help="Who confirmed it (default Christopher)")
+    p_owner.add_argument("--note", required=True,
+                         help="The owner's confirmation, in his words (required)")
+
 
 def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
     """Upstream ``kanban_parser.build_parser`` plus the NorCal subcommands/flags."""
@@ -721,7 +737,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
-    "reconcile-overtaken", "loop-repair",
+    "reconcile-overtaken", "loop-repair", "owner-resolve",
     "gc",
 })
 
@@ -2509,6 +2525,19 @@ def _cmd_lessons(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_owner_resolve(args: argparse.Namespace) -> int:
+    """Close one card as resolved, confirmed by its owner."""
+    with kbc.connect_closing() as conn:
+        ok, err = kb.owner_resolve(
+            conn, args.task_id, confirmed_by=args.confirmed_by, note=args.note,
+        )
+    if not ok:
+        print(f"cannot owner-resolve {args.task_id}: {err}", file=sys.stderr)
+        return 1
+    print(f"{args.task_id} closed: resolved, confirmed by {args.confirmed_by}")
+    return 0
+
+
 def _cmd_reconcile_overtaken(args: argparse.Namespace) -> int:
     """Record the OVERTAKEN_BY_EVENTS terminal disposition on one card."""
     actor = _profile_author()
@@ -2586,6 +2615,7 @@ _HANDLERS = {
     "lesson-candidates": _cmd_lesson_candidates, "lessons": _cmd_lessons,
     "promote": _cmd_promote,
     "archive": _cmd_archive, "reconcile-overtaken": _cmd_reconcile_overtaken,
+    "owner-resolve": _cmd_owner_resolve,
     "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,
