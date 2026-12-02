@@ -1206,7 +1206,7 @@ class TestLedgerIsTheEvidence:
 class TestToolRegistration:
     def test_tools_are_registered(self, kanban_home):
         """Reachability. A tool the registry does not expose binds nobody."""
-        from tools import kanban_tools as kt  # noqa: F401
+        from tools import kanban_tools as kt
         from tools.registry import registry
 
         for name in (
@@ -1234,7 +1234,7 @@ class TestToolRegistration:
         orchestrator-only and therefore absent from Erika's catalog, which
         blocked t_f066606f.
         """
-        from tools import kanban_tools  # noqa: F401 — ensure registered
+        from tools import kanban_tools
         from tools import tool_search
         from tools.registry import invalidate_check_fn_cache, registry
         from toolsets import resolve_toolset
@@ -1251,7 +1251,7 @@ class TestToolRegistration:
             "kanban_lessons", "kanban_promote_lesson",
         } <= names, names
 
-        _visible, deferrable = tool_search.classify_tools(defs, eager_servers=())
+        _visible, deferrable = tool_search.classify_tools(defs, eager_servers=(), eager_tools=())
         catalog = tool_search.build_catalog(deferrable)
         catalog_names = {entry.name for entry in catalog}
         assert {"kanban_retire_lesson", "kanban_supersede"} <= catalog_names

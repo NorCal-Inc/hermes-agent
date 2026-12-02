@@ -60,115 +60,63 @@ def test_eager_matches_plugin_toolset_name(monkeypatch):
     assert ts._is_eager_server_tool("other_tool", ("kanban",)) is False
 
 
-# ── t_857b9700 (Erika ingress category 2: stop kanban tool-schema rediscovery) ──────────────
-#
-# Baseline (Erika state.db, 7 days to 2026-12-02): tool_search + tool_describe = 23/125 (18.4%)
-# of all tool calls in kanban sessions, 373/1686 (22.1%) in cron sessions -- mostly re-describing
-# the same handful of kanban verbs every session. Fix: default `tools.tool_search.eager_servers`
-# now includes "kanban" (hermes_cli/config_defaults.py), so a session that already holds the
-# kanban toolset gets those verbs directly in its tool array instead of behind tool_search/
-# tool_describe. A session without the kanban toolset has no kanban_* tools to move, so it is
-# byte-for-byte unaffected. No config.yaml edit: six lead profiles already set this by hand in
-# their own config.yaml (`eager_servers: [playwright, kanban]`); this only changes the shared
-# code default that `default`/`erika`/`overall_manager` (no profile override) were missing.
+# ── t_857b9700: the kanban verbs sessions kept re-describing are directly visible ─────────────
+# These use the real registry and real ``get_tool_definitions``: a fake registry holding only
+# the named verbs hid that promoting the whole kanban toolset exposed 17-19 tools.
 
-class _FakeRegistryEntry:
-    def __init__(self, toolset):
-        self.toolset = toolset
+_EAGER_KANBAN = frozenset({
+    "kanban_list", "kanban_show", "kanban_comment", "kanban_create",
+    "kanban_lessons", "kanban_promote_lesson", "kanban_retire_lesson",
+})
 
 
-def _patch_registry_toolsets(monkeypatch, mapping):
-    """Fake tools.registry.registry.get_entry(name).toolset per ``mapping`` (default 'other')."""
-    import tools.registry as reg
-    monkeypatch.setattr(reg.registry, "get_entry",
-                        lambda n: _FakeRegistryEntry(mapping.get(n, "other")))
+@pytest.fixture
+def _isolated_kanban(monkeypatch, tmp_path):
+    import os
+    for key in [k for k in os.environ if k.startswith("HERMES_KANBAN_")]:
+        monkeypatch.delenv(key)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("toolsets: [kanban]\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
 
-def _erika_like_session_tool_defs():
-    """Core tools this session can always reach + the kanban verbs an Erika/kanban-toolset
-    session holds (the exact names named in t_857b9700's baseline) + one unrelated deferrable
-    plugin tool, so the bridge still has something to defer after the fix -- matching the real
-    baseline, where kanban sessions still spend *some* tool_search budget on non-kanban tools."""
-    core = [_td(n) for n in ("terminal", "read_file", "write_file")]
-    kanban = [_td(n) for n in (
-        "kanban_list", "kanban_show", "kanban_comment", "kanban_create",
-        "kanban_lessons", "kanban_promote_lesson", "kanban_retire_lesson",
-    )]
-    other_plugin = [_td("mcp__cloudflare__dns_list")]
-    return core, kanban, other_plugin
-
-
-def test_default_config_makes_kanban_eager():
-    """Regression guard on the fix itself: DEFAULT_CONFIG is what every profile without its own
-    `tools.tool_search.eager_servers` override inherits (default/erika/overall_manager included)."""
+def _assemble(toolsets, **overrides):
+    import model_tools
     from hermes_cli.config_defaults import DEFAULT_CONFIG
-    assert DEFAULT_CONFIG["tools"]["tool_search"]["eager_servers"] == ["kanban"]
-    cfg = ts.ToolSearchConfig.from_raw(DEFAULT_CONFIG["tools"]["tool_search"])
-    assert cfg.eager_servers == ("kanban",)
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+    raw = model_tools.get_tool_definitions(enabled_toolsets=toolsets, skip_tool_search_assembly=True)
+    cfg = ts.ToolSearchConfig.from_raw({**DEFAULT_CONFIG["tools"]["tool_search"], **overrides})
+    return raw, ts.assemble_tool_defs(raw, context_length=200_000, config=cfg).tool_defs
 
 
-def test_kanban_verbs_visible_for_session_holding_kanban_toolset(monkeypatch):
-    """Fresh-session assembly, Erika-like (holds the kanban toolset): before the fix the kanban
-    verbs sit behind tool_search; after, they are in the directly-visible array. The other
-    deferrable tool (not kanban) stays deferred either way -- this is scoped to kanban only."""
-    core, kanban, other = _erika_like_session_tool_defs()
-    mapping = {t["function"]["name"]: "terminal" for t in core}
-    mapping.update({t["function"]["name"]: "kanban" for t in kanban})
-    mapping.update({t["function"]["name"]: "mcp-cloudflare" for t in other})
-    _patch_registry_toolsets(monkeypatch, mapping)
-    monkeypatch.setattr(ts, "_DIRECT_SURFACE_TOOLSETS", frozenset({"terminal"}))
-    defs = core + kanban + other
-    core_names = {t["function"]["name"] for t in core}
-    kanban_names = {t["function"]["name"] for t in kanban}
-
-    before_visible, _before_deferrable = ts.classify_tools(defs, eager_servers=())
-    after_visible, after_deferrable = ts.classify_tools(defs, eager_servers=("kanban",))
-
-    before_visible_names = {d["function"]["name"] for d in before_visible}
-    after_visible_names = {d["function"]["name"] for d in after_visible}
-    assert before_visible_names == core_names  # old default: kanban verbs deferred behind the bridge
-    assert after_visible_names == core_names | kanban_names  # new default: kanban verbs visible directly
-    assert {d["function"]["name"] for d in after_deferrable} == {"mcp__cloudflare__dns_list"}
-    assert len(after_visible) - len(before_visible) == len(kanban)
+def _names(defs):
+    return {d["function"]["name"] for d in defs}
 
 
-def test_session_without_kanban_toolset_is_unaffected(monkeypatch):
-    """A session that never held the kanban toolset has no kanban_* tools to move: the
-    eager_servers default must not change its classification at all."""
-    core, _kanban, other = _erika_like_session_tool_defs()
-    mapping = {t["function"]["name"]: "terminal" for t in core}
-    mapping.update({t["function"]["name"]: "mcp-cloudflare" for t in other})
-    _patch_registry_toolsets(monkeypatch, mapping)
-    monkeypatch.setattr(ts, "_DIRECT_SURFACE_TOOLSETS", frozenset({"terminal"}))
-    defs = core + other
-
-    before = ts.classify_tools(defs, eager_servers=())
-    after = ts.classify_tools(defs, eager_servers=("kanban",))
-    assert before == after
+def test_config_parses_eager_tools():
+    cfg = ts.ToolSearchConfig.from_raw({"eager_tools": [" kanban_show ", "kanban_show", "", 3]})
+    assert cfg.eager_tools == ("kanban_show",)
+    assert ts.ToolSearchConfig.from_raw({}).eager_tools == ()
 
 
-def test_assemble_tool_defs_array_size_before_after(monkeypatch):
-    """Before/after model-visible tool array size for the same fresh-session tool_defs: the
-    bridge (tool_search/tool_describe/tool_call) stays present both times because the unrelated
-    plugin tool is still deferred, but the array grows by exactly the number of kanban verbs
-    moved from behind the bridge into direct visibility."""
-    core, kanban, other = _erika_like_session_tool_defs()
-    mapping = {t["function"]["name"]: "terminal" for t in core}
-    mapping.update({t["function"]["name"]: "kanban" for t in kanban})
-    mapping.update({t["function"]["name"]: "mcp-cloudflare" for t in other})
-    _patch_registry_toolsets(monkeypatch, mapping)
-    monkeypatch.setattr(ts, "_DIRECT_SURFACE_TOOLSETS", frozenset({"terminal"}))
-    defs = core + kanban + other
-    kanban_names = {t["function"]["name"] for t in kanban}
+@pytest.mark.parametrize("worker", [False, True])
+def test_only_named_kanban_verbs_become_visible(_isolated_kanban, monkeypatch, worker):
+    if worker:
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_00000000")
+    toolsets = ["terminal", "file", "kanban"]
+    raw, before = _assemble(toolsets, eager_tools=[])
+    _, after = _assemble(toolsets)
+    held = {n for n in _names(raw) if n.startswith("kanban_")}
+    assert not held & _names(before)
+    visible = {n for n in _names(after) if n.startswith("kanban_")}
+    assert visible == held & _EAGER_KANBAN
+    assert {"kanban_show", "kanban_comment", "kanban_create"} <= visible
+    assert held - visible  # the rest of the toolset stays behind the bridge
+    assert len(after) - len(before) == len(visible)
+    assert _assemble(toolsets)[1] == after  # stable array
 
-    before_cfg = ts.ToolSearchConfig.from_raw({"eager_servers": []})
-    after_cfg = ts.ToolSearchConfig.from_raw({"eager_servers": ["kanban"]})
-    before = ts.assemble_tool_defs(defs, config=before_cfg)
-    after = ts.assemble_tool_defs(defs, config=after_cfg)
 
-    assert before.activated and after.activated  # bridge present both times
-    before_names = {d["function"]["name"] for d in before.tool_defs}
-    after_names = {d["function"]["name"] for d in after.tool_defs}
-    assert not (kanban_names & before_names)  # before: kanban verbs are NOT in the model-visible array
-    assert kanban_names <= after_names  # after: they are, directly
-    assert len(after.tool_defs) - len(before.tool_defs) == len(kanban)
+def test_session_without_kanban_toolset_is_unaffected(_isolated_kanban):
+    toolsets = ["terminal", "file", "web"]
+    assert _assemble(toolsets, eager_tools=[])[1] == _assemble(toolsets)[1]

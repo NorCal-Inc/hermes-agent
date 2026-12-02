@@ -56,7 +56,9 @@ class ToolSearchConfig:
     # (2026-10-05). Lets a profile keep a huge catalog (e.g. Cloudflare) deferred while a
     # small, constantly-used server (e.g. Playwright, kanban) is called directly -- models
     # were mis-calling those tools through tool_call (wrong wrapper, missing args).
-    eager_servers: Tuple[str, ...] = ()
+    eager_servers: tuple[str, ...] = ()
+    # Individual tool names kept directly visible, for toolsets too large to promote whole.
+    eager_tools: tuple[str, ...] = ()
 
     @property
     def effective_defer_tools(self) -> frozenset:
@@ -83,6 +85,9 @@ class ToolSearchConfig:
             eager_raw = [eager_raw]
         eager_servers = tuple(sorted({str(x).strip().lower() for x in eager_raw
                                       if isinstance(x, (str, int)) and str(x).strip()}))
+        tools_raw = raw.get("eager_tools") or []
+        if isinstance(tools_raw, str):
+            tools_raw = [tools_raw]
         return cls(
             enabled=_tri_state(raw.get("enabled", "auto")),
             threshold_pct=max(0.0, min(100.0, _safe_float(raw.get("threshold_pct"), 5.0))),
@@ -93,7 +98,9 @@ class ToolSearchConfig:
             listing_max_tokens=_clamped_int(raw.get("listing_max_tokens"), 4000, 200, 60000),
             defer_tools=(frozenset(str(n).strip() for n in defer_raw if str(n).strip())
                          if isinstance(defer_raw, (list, tuple, set)) else None),
-            eager_servers=eager_servers)
+            eager_servers=eager_servers,
+            eager_tools=tuple(sorted({str(x).strip() for x in tools_raw
+                                      if isinstance(x, str) and x.strip()})))
 
 
 _TRI_STATE_ALIASES = {"true": "on", "1": "on", "yes": "on", "false": "off", "0": "off", "no": "off"}
@@ -214,25 +221,29 @@ def _is_eager_server_tool(name: str, eager_servers: Iterable[str]) -> bool:
 
 def classify_tools(tool_defs: list[dict[str, Any]], defer_tools: Optional[frozenset] = None,
                    eager_servers: Optional[Iterable[str]] = None,
+                   eager_tools: Optional[Iterable[str]] = None,
                    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split a tool-defs list into (visible, deferrable); bridge tools are dropped (re-added
-    after classification). Tools of a configured ``eager_servers`` server stay visible;
-    ``eager_servers=None`` reads ``tools.tool_search.eager_servers``."""
+    after classification). Tools of a configured ``eager_servers`` server, and tools named in
+    ``eager_tools``, stay visible; ``None`` reads the matching ``tools.tool_search`` key."""
     if eager_servers is None:
         eager_servers = load_config_readonly().eager_servers
+    if eager_tools is None:
+        eager_tools = load_config_readonly().eager_tools
+    eager_names = frozenset(eager_tools)
     visible: list[dict[str, Any]] = []
     deferrable: list[dict[str, Any]] = []
     for td, name in zip(tool_defs, _tool_def_names(tool_defs)):
         if name not in BRIDGE_TOOL_NAMES:
             (deferrable if is_deferrable_tool_name(name, defer_tools)
-             and not _is_eager_server_tool(name, eager_servers) else visible).append(td)
+             and name not in eager_names and not _is_eager_server_tool(name, eager_servers) else visible).append(td)
     return visible, deferrable
 
 
 def _deferrable_in(tool_defs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Deferrable subset of pre-assembly ``tool_defs`` under the read-only user config."""
     cfg = load_config_readonly()
-    return classify_tools(tool_defs, cfg.effective_defer_tools, cfg.eager_servers)[1]
+    return classify_tools(tool_defs, cfg.effective_defer_tools, cfg.eager_servers, cfg.eager_tools)[1]
 
 
 def estimate_tokens_from_schemas(tool_defs: Iterable[dict[str, Any]]) -> int:
@@ -392,7 +403,7 @@ def assemble_tool_defs(tool_defs: list[dict[str, Any]], *, context_length: Optio
     incoming = [td for td, name in zip(tool_defs, _tool_def_names(tool_defs))
                 if name not in BRIDGE_TOOL_NAMES]
     visible, deferrable = classify_tools(incoming, config.effective_defer_tools,
-                                         config.eager_servers)
+                                         config.eager_servers, config.eager_tools)
     connections_granted = connections_in_scope(incoming)
     if not deferrable:
         if should_activate(config, 0, context_length, connections_granted=connections_granted):
