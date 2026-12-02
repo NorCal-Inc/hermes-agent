@@ -2116,6 +2116,20 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
             # Range 200..60000.
             "listing_max_tokens": 4000,
+            # MCP servers / plugin toolsets whose tools stay directly visible instead of being
+            # replaced by the bridge, for any session that already holds that toolset (a session
+            # without it is unaffected -- there's nothing of that server's to move). "kanban" is
+            # the default here (2026-12-02, t_857b9700): kanban sessions (Erika and cron) measured
+            # 18-22% of all tool calls spent on tool_search/tool_describe just to rediscover the
+            # same handful of kanban verbs (kanban_list, kanban_show, kanban_comment,
+            # kanban_create, kanban_lessons, lesson promote/retire) every session, because the
+            # kanban plugin toolset is not in _DIRECT_SURFACE_TOOLSETS and so defers like any other
+            # plugin. Six lead profiles already carried `eager_servers: [playwright, kanban]` by
+            # hand in their own config.yaml; this bakes the kanban half into the shared default so
+            # every profile that holds the kanban toolset gets it without a config.yaml edit per
+            # profile -- an explicit profile override (incl. the empty list) still replaces this
+            # wholesale, same as `defer` above.
+            "eager_servers": ["kanban"],
             # Tools replaced by the bridge by default. This list intentionally includes cold,
             # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
             # tool eager. The runtime fallback in tools/tool_search.py derives from this value.
