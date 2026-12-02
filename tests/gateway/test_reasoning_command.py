@@ -44,15 +44,26 @@ def _make_runner():
     return runner
 
 
-def _run_agent_capturing_toolsets(tmp_path, monkeypatch, profile):
+def _run_agent_capturing_toolsets(tmp_path, monkeypatch, profile, orchestrator_profile=None):
     """Drive ``_run_agent`` once and return the toolsets the agent was built with.
 
     ``platform_toolsets`` and two ``mcp_servers`` are configured so the caller
     can distinguish "resolved toolsets reached the agent" from "the
     thin-executive ceiling replaced them".
+
+    ``orchestrator_profile``, when given, is written to this fixture's own
+    isolated ``config.yaml`` as ``kanban.orchestrator_profile`` and
+    ``HERMES_HOME`` is pointed at the same fixture dir, so
+    ``_norcal_configured_executive_profile()`` (``gateway/session_execution.py``)
+    reads this test's value instead of the real install's config.
     """
     hermes_home = tmp_path / "hermes"
     hermes_home.mkdir()
+    orchestrator_yaml = (
+        f"kanban:\n  orchestrator_profile: {orchestrator_profile}\n"
+        if orchestrator_profile is not None
+        else ""
+    )
     (hermes_home / "config.yaml").write_text(
         "platform_toolsets:\n"
         "  cli: [web, memory]\n"
@@ -60,9 +71,11 @@ def _run_agent_capturing_toolsets(tmp_path, monkeypatch, profile):
         "  exa:\n"
         "    url: https://mcp.exa.ai/mcp\n"
         "  web-search-prime:\n"
-        "    url: https://api.z.ai/api/mcp/web_search_prime/mcp\n",
+        "    url: https://api.z.ai/api/mcp/web_search_prime/mcp\n"
+        f"{orchestrator_yaml}",
         encoding="utf-8",
     )
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
 
     monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
     monkeypatch.setattr(gateway_run, "_env_path", hermes_home / ".env")
@@ -242,6 +255,39 @@ class TestReasoningCommand:
         """
         enabled_toolsets = set(
             _run_agent_capturing_toolsets(tmp_path, monkeypatch, profile="team-leader")
+        )
+        assert "web" in enabled_toolsets
+
+    def test_thin_executive_ceiling_applies_to_the_configured_orchestrator_profile_name(
+        self, tmp_path, monkeypatch
+    ):
+        """Regression (category 9): the ceiling must key off the *configured*
+        orchestrator profile name, not a hardcoded ``"default"`` literal.
+
+        On this install ``kanban.orchestrator_profile`` is ``erika`` — a named
+        profile, not the literal string ``"default"``. Before this fix,
+        ``_norcal_thin_executive_mode`` compared ``source.profile`` to the
+        hardcoded literal ``"default"`` only, so ``"erika" != "default"`` on
+        every turn and the ceiling never engaged for any of Erika's
+        gateway-routed sessions (desktop app chat, in particular) — the one
+        real-execution surface this was supposed to force through delegation
+        never got forced. See ``_norcal_configured_executive_profile``.
+        """
+        toolsets = _run_agent_capturing_toolsets(
+            tmp_path, monkeypatch, profile="erika", orchestrator_profile="erika"
+        )
+        assert toolsets == ["executive"]
+
+    def test_thin_executive_ceiling_falls_back_to_default_when_unconfigured(
+        self, tmp_path, monkeypatch
+    ):
+        """Installs that never set ``kanban.orchestrator_profile`` keep the
+        original literal-``"default"`` behavior unchanged: a named profile
+        (even one that happens to be called ``erika``) is not capped unless
+        it is the one the install configured as its orchestrator/executive.
+        """
+        enabled_toolsets = set(
+            _run_agent_capturing_toolsets(tmp_path, monkeypatch, profile="erika")
         )
         assert "web" in enabled_toolsets
 

@@ -30,9 +30,36 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 logger = logging.getLogger("gateway.run")
 
 
+def _norcal_configured_executive_profile() -> str:
+    """The orchestrator/thin-executive profile name (``kanban.orchestrator_profile`` in
+    config.yaml), normalized; falls back to the literal ``"default"`` when unset so
+    installs that never configure it keep the original behavior unchanged.
+
+    Bug this replaces (#category-9 excessive executive-side execution): the ceiling below
+    used to compare ``source.profile`` to the hardcoded literal ``"default"`` only. On an
+    install where the configured orchestrator/executive profile is actually named
+    something else (here: ``erika``), ``"erika" != "default"`` on every turn, so the thin
+    ceiling — and the ``executive`` toolset it installs (kanban_create/kanban_show/
+    read_file/search_files; terminal and execute_code deliberately excluded) — never
+    engaged for any of that profile's gateway-routed turns. Reading the configured name
+    here, the same way ``tools/kanban_tools.py::_configured_orchestrator_profile`` already
+    does for kanban operator-authority checks, keeps both checks pointed at one source of
+    truth instead of a second hardcoded guess.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
+    except Exception:
+        return "default"
+    raw = cfg_get(cfg, "kanban", "orchestrator_profile", default="") or ""
+    normalized = str(raw).strip().lower()
+    return normalized or "default"
+
+
 def _norcal_thin_executive_mode(source) -> bool:
-    """Fork (NorCal): True only for the default/Erika gateway profile."""
-    return str(getattr(source, "profile", None) or "default").strip() == "default"
+    """Fork (NorCal): True only for the configured default/Erika gateway profile."""
+    configured = _norcal_configured_executive_profile()
+    return str(getattr(source, "profile", None) or "default").strip().lower() == configured
 
 
 def _norcal_agent_ephemeral(source, session_key, combined_ephemeral):
