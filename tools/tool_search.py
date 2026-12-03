@@ -16,7 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from hermes_cli.config_defaults import DEFAULT_CONFIG
+from hermes_cli.config_defaults import DEFAULT_CONFIG, DEFAULT_EAGER_TOOLS
 from tools.registry import tool_error
 from toolsets import CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
 from tools.tool_search_catalog import (
@@ -85,7 +85,11 @@ class ToolSearchConfig:
             eager_raw = [eager_raw]
         eager_servers = tuple(sorted({str(x).strip().lower() for x in eager_raw
                                       if isinstance(x, (str, int)) and str(x).strip()}))
-        tools_raw = raw.get("eager_tools") or []
+        tools_raw = raw.get("eager_tools")
+        if tools_raw is None:
+            # Unset: the built-in list, except for a profile that already opted out with an
+            # explicit empty ``eager_servers``.
+            tools_raw = [] if raw.get("eager_servers") in ([], "") else DEFAULT_EAGER_TOOLS
         if isinstance(tools_raw, str):
             tools_raw = [tools_raw]
         return cls(

@@ -97,7 +97,31 @@ def _names(defs):
 def test_config_parses_eager_tools():
     cfg = ts.ToolSearchConfig.from_raw({"eager_tools": [" kanban_show ", "kanban_show", "", 3]})
     assert cfg.eager_tools == ("kanban_show",)
-    assert ts.ToolSearchConfig.from_raw({}).eager_tools == ()
+    assert set(ts.ToolSearchConfig.from_raw({}).eager_tools) == _EAGER_KANBAN
+    assert ts.ToolSearchConfig.from_raw({"eager_tools": []}).eager_tools == ()
+    assert ts.ToolSearchConfig.from_raw({"eager_servers": []}).eager_tools == ()
+    assert set(ts.ToolSearchConfig.from_raw({"eager_servers": ["playwright"]}).eager_tools) == _EAGER_KANBAN
+
+
+@pytest.mark.parametrize("user_yaml, expect_visible", [
+    ("", True),
+    ("tools:\n  tool_search:\n    eager_servers: []\n", False),
+    ("tools:\n  tool_search:\n    eager_tools: []\n", False),
+    ("tools:\n  tool_search:\n    eager_servers: []\n    eager_tools: [kanban_show]\n", True),
+])
+def test_profile_config_opt_out_through_real_loader(_isolated_kanban, tmp_path, user_yaml, expect_visible):
+    """The merged (defaults + profile YAML) config, as a live session loads it."""
+    (tmp_path / "config.yaml").write_text("toolsets: [kanban]\n" + user_yaml)
+    import model_tools
+    from tools.registry import invalidate_check_fn_cache
+    invalidate_check_fn_cache()
+    raw = model_tools.get_tool_definitions(enabled_toolsets=["terminal", "file", "kanban"],
+                                           skip_tool_search_assembly=True)
+    out = ts.assemble_tool_defs(raw, context_length=200_000, config=ts.load_config()).tool_defs
+    visible = {n for n in _names(out) if n.startswith("kanban_")}
+    assert bool(visible) is expect_visible, visible
+    if "[kanban_show]" in user_yaml:
+        assert visible == {"kanban_show"}
 
 
 @pytest.mark.parametrize("worker", [False, True])

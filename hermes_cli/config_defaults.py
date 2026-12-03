@@ -30,6 +30,14 @@ def _aux(timeout, *, reasoning_effort=True, **extra):
     return d
 
 
+# The kanban verbs sessions kept re-describing through tool_search (t_857b9700). The rest of
+# the kanban toolset stays behind the bridge: promoting all of it roughly quadrupled the array.
+DEFAULT_EAGER_TOOLS = (
+    "kanban_list", "kanban_show", "kanban_comment", "kanban_create",
+    "kanban_lessons", "kanban_promote_lesson", "kanban_retire_lesson",
+)
+
+
 DEFAULT_CONFIG = {
     "model": "",
     "providers": {},
@@ -2116,18 +2124,13 @@ DEFAULT_CONFIG = {
             # Absolute cap on the embedded listing in tokens (chars/4), regardless of context size.
             # Range 200..60000.
             "listing_max_tokens": 4000,
-            # MCP servers / plugin toolsets whose tools all stay directly visible, for any
-            # session that already holds that toolset.
-            "eager_servers": [],
             # Individual tools that stay directly visible, for any session that already holds
-            # them; this grants nothing. The default is only the kanban verbs sessions kept
-            # re-describing through tool_search (t_857b9700). The rest of the kanban toolset
-            # stays behind the bridge: promoting all of it roughly quadrupled the tool array.
-            # An explicit list replaces this wholesale ([] = none).
-            "eager_tools": [
-                "kanban_list", "kanban_show", "kanban_comment", "kanban_create",
-                "kanban_lessons", "kanban_promote_lesson", "kanban_retire_lesson",
-            ],
+            # them; this grants nothing. None = the built-in list (DEFAULT_EAGER_TOOLS), unless
+            # the profile sets ``eager_servers: []``, which keeps meaning "nothing extra eager".
+            # An explicit list replaces it wholesale ([] = none). ``eager_servers`` (whole MCP
+            # servers / plugin toolsets) is deliberately not defaulted here, so a merged config
+            # can tell a profile's explicit [] from an unset key.
+            "eager_tools": None,
             # Tools replaced by the bridge by default. This list intentionally includes cold,
             # event-triggered built-ins; an explicit list replaces it wholesale and [] keeps every
             # tool eager. The runtime fallback in tools/tool_search.py derives from this value.
