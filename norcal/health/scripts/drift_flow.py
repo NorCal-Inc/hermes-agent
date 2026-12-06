@@ -369,9 +369,15 @@ def process(monitor, rerun, lines):
             continue
         ledger("resolved", fp, rec, duration=duration(rec["first_seen"]),
                task=rec.get("task"), deferred=bool(rec.get("deferred")))
-        close_task(rec.get("task"), "drift-flow: monitor now sees this drift resolved; card closed.")
-        msg = (f"✅ Drift repaired: {name(rec['subject'])} now matches.\n"
-               f"Was: {LABEL.get(rec['kind'], rec['kind'])}. Open {duration(rec['first_seen'])}.")
+        close_task(rec.get("task"), "drift-flow: current check recovered; historical cause unresolved; "
+                   "deferred pending recurrence." if rec.get("deferred")
+                   else "drift-flow: monitor now sees this drift resolved; card closed.")
+        if rec.get("deferred"):
+            head = (f"Drift check recovered: {name(rec['subject'])}. Current check recovered; "
+                    "historical cause unresolved; deferred pending recurrence.")
+        else:
+            head = f"✅ Drift repaired: {name(rec['subject'])} now matches."
+        msg = f"{head}\nWas: {LABEL.get(rec['kind'], rec['kind'])}. Open {duration(rec['first_seen'])}."
         if rec.get("note"):
             msg += f"\nWhat was done: {rec['note']}"
         out.append(msg)

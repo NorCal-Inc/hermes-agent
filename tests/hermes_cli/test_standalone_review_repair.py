@@ -276,3 +276,20 @@ def test_standalone_review_fail_stops_at_the_attempt_cap(
         assert len(kb._repair_ids_for_subject(conn, subject_id)) == 1
         assert _row(conn, second)["status"] == "running"
         assert len(_events(conn, subject_id, "repair_deferred_pending_recurrence")) == 1
+
+
+def test_review_of_a_repair_card_counts_against_the_root_incident(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kb, "repair_attempt_cap", lambda: 1)
+    with kb.connect_closing() as conn:
+        subject_id, review_id = _make_standalone_review(conn)
+        ok, repair_id = kb.route_standalone_review_fail(conn, review_id, reason="boom")
+        assert ok
+        # A second review, hung off the repair card, must not get a fresh count.
+        child = kb.create_task(conn, title="review of repair", assignee="reviewer")
+        kb.link_tasks(conn, repair_id, child)
+        ok2, detail = kb.route_standalone_review_fail(conn, child, reason="boom again")
+        assert not ok2 and subject_id in detail
+        assert kb._repair_ids_for_subject(conn, repair_id) == []
+        assert _events(conn, subject_id, "repair_deferred_pending_recurrence")

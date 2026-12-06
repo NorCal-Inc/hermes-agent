@@ -171,6 +171,19 @@ class TestDriftFlowUsage(unittest.TestCase):
         out = self.process(self.behind()[:1] + ["F\tahead\tcompany/checkout\tunpushed commit\n", "C\thermes/repos/acme\n", "C\tcompany/checkout\n"], 660)
         self.assertIn("checkout", out)
         self.assertTrue((self.root/"argv.json").exists())
+    def test_deferred_drift_that_clears_is_not_reported_as_repaired(self):
+        self.defer()
+        out = self.process(self.clean(), 900)
+        self.assertIn("historical cause unresolved; deferred pending recurrence", out)
+        self.assertNotIn("repaired", out.lower())
+        self.assertNotIn("fixed", out.lower())
+    def test_security_gate_still_escalates_while_a_drift_is_deferred(self):
+        self.defer()
+        (self.root/"argv.json").unlink()
+        gate = "security/company-isolation"
+        out = self.process(self.behind() + ["F\tcheck_failed\t"+gate+"\tsecurity gate red\n", "C\t"+gate+"\n"], 660)
+        self.assertIn("company-isolation", out)
+        self.assertTrue((self.root/"argv.json").exists())
     def test_repair_that_cannot_start_posts_one_needs_you(self):
         os.environ["DRIFT_FLOW_NO_HANDOFF"] = "1"
         out = self.process(self.behind())

@@ -276,6 +276,16 @@ for entry in "${SERVICES[@]}"; do
       fi
     fi
   fi
+  # Written before the grace cache can absorb the failure (t_8350cf47), so every
+  # all-route failure keeps its exit statuses.
+  if [ "$_fetch_ok" != 1 ]; then
+    # Durable diagnostic (t_9c360d3b): record the failing fetch with the remote scheme so a
+    # transient failure that clears before a repair card runs still leaves evidence.
+    mkdir -p "${DRIFT_STATE_DIR:-$HOME/.hermes/state/drift-flow}" 2>/dev/null
+    printf '%s\t%s\toperation=git-fetch-routes\texit_by_route=https0:%s,ssh22:%s,ssh443:%s,https:%s\thttps0_failures=%s\thttps0_err=%s\tssh443_err=%s\thttps_err=%s\n' \
+      "$(date -u +%FT%TZ)" "$subj" "$_x0" "$_x22" "$_x443" "$_xh" "$_r0" "$_e0" "$_e443" "$_eh" \
+      >> "${DRIFT_STATE_DIR:-$HOME/.hermes/state/drift-flow}/fetch-failures.log" 2>/dev/null
+  fi
   # Fourth guard (t_7a0c8340 attempt 5): GitHub intermittently rejects the key on every
   # route for a short window. If this checkout's origin/$branch ref was refreshed by a
   # successful fetch within DRIFT_FETCH_GRACE seconds (default 3h), compare against that
@@ -327,12 +337,6 @@ for entry in "${SERVICES[@]}"; do
     err="$(cat "$_DT"/fetch-err 2>/dev/null | tr '\n' ' ')"
     # t_4116fd46: an https origin cannot yield an SSH publickey error; label it so the alert is not read as this repo's SSH key failing.
     err="$(_label_err "$repo_dir" "$err" | _redact)"  # t_b9d4251d a19: single labelling path (was a duplicated inline copy)
-    # Durable diagnostic (t_9c360d3b): record the failing fetch with the remote scheme so a
-    # transient failure that clears before a repair card runs still leaves evidence.
-    mkdir -p "${DRIFT_STATE_DIR:-$HOME/.hermes/state/drift-flow}" 2>/dev/null
-    printf '%s\t%s\toperation=git-fetch-routes\texit_by_route=https0:%s,ssh22:%s,ssh443:%s,https:%s\thttps0_failures=%s\thttps0_err=%s\tssh443_err=%s\thttps_err=%s\n' \
-      "$(date -u +%FT%TZ)" "$subj" "$_x0" "$_x22" "$_x443" "$_xh" "$_r0" "$_e0" "$_e443" "$_eh" \
-      >> "${DRIFT_STATE_DIR:-$HOME/.hermes/state/drift-flow}/fetch-failures.log" 2>/dev/null
     printf '%s\t%s\toperation=git-fetch\texit_status=%s\troutes_failed=ssh22:%s,ssh443:%s,https:%s\tfetch_head_age=%ss\tssh22_first_err=%s\tssh22_last_err=%s\n' "$(date -u +%FT%TZ)" "$subj" "$_lrc" "$_r22" "$_r443" "$_rhttps" \
       "$([ -f "$repo_dir/.git/FETCH_HEAD" ] && echo $(( $(date +%s) - $(stat -c %Y "$repo_dir/.git/FETCH_HEAD") )) || echo none)" \
       "$(printf '%s' "${_err22_first:-}" | _redact)" \
@@ -395,7 +399,7 @@ for entry in "${SERVICES[@]}"; do
   local_head="$(git -C "$repo_dir" log -1 --format='%h %ci' 2>/dev/null || echo "?")"
 
   if [ "$rc_behind" -ne 0 ] || [ "$rc_ahead" -ne 0 ]; then
-    err="$(cat "$_DT"/rl-err 2>/dev/null | tr '\n' ' ')"; err="$(_label_err "$repo_dir" "$err" | _redact) (git rev-list exit behind=$rc_behind ahead=$rc_ahead)"
+    err="$(cat "$_DT"/rl-err 2>/dev/null | tr '\n' ' ')"; err="(git rev-list exit behind=$rc_behind ahead=$rc_ahead) $(_label_err "$repo_dir" "$err" | _redact)"
     if _is_permission_error "$err"; then
       REPORT+="[PERMISSION] $svc ($repo_dir): git inspection blocked by an ownership/permission error, state UNVERIFIED (not drift) -- $err\n"
       _flow check_failed "$subj" "Git was blocked by an ownership or permission error: $err"
@@ -467,7 +471,7 @@ for entry in "${SERVICES[@]}"; do
   dirty="$(git -C "$repo_dir" status --porcelain 2>"$_DT"/st-err | wc -l)"
   rc_status=${PIPESTATUS[0]}
   if [ "$rc_status" -ne 0 ]; then
-    err="$(cat "$_DT"/st-err 2>/dev/null | tr '\n' ' ')"; err="$(_label_err "$repo_dir" "$err" | _redact) (git status exit $rc_status)"
+    err="$(cat "$_DT"/st-err 2>/dev/null | tr '\n' ' ')"; err="(git status exit $rc_status) $(_label_err "$repo_dir" "$err" | _redact)"
     if _is_permission_error "$err"; then
       REPORT+="[PERMISSION] $svc ($repo_dir): git inspection blocked by an ownership/permission error, state UNVERIFIED (not drift) -- $err\n"
       _flow check_failed "$subj" "Git was blocked by an ownership or permission error: $err"

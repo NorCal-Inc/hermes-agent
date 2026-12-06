@@ -4647,6 +4647,31 @@ def _repair_ids_for_subject(conn: sqlite3.Connection, subject_id: str) -> list:
     return [r["id"] for r in rows]
 
 
+def _incident_repair_count(
+    conn: sqlite3.Connection, subject_id: str
+) -> tuple[str, int]:
+    """``(root subject, repairs in the whole incident)`` for ``subject_id``.
+
+    A repair card (or a repair of a repair) belongs to its root subject's
+    incident, so a descendant never starts a fresh five-attempt count.
+    """
+    root, seen = subject_id, {subject_id}
+    while True:
+        up = [t for t in relation_targets(conn, root, RELATION_REPAIRS) if t not in seen]
+        if not up:
+            break
+        root = up[0]
+        seen.add(root)
+    found: set = set()
+    pending = [root]
+    while pending:
+        for rid in _repair_ids_for_subject(conn, pending.pop()):
+            if rid not in found and rid != root:
+                found.add(rid)
+                pending.append(rid)
+    return root, len(found)
+
+
 def open_repair_for_subject(
     conn: sqlite3.Connection, subject_id: str, *, exclude: Iterable[str] = (),
 ) -> Optional[str]:
@@ -5015,11 +5040,13 @@ def _open_auto_repair(
     # counts every repair card ever linked to the subject, so a renamed
     # replacement or a verifier rejection cannot reset it. Applies in every
     # attempt-budget mode (advisory included): Christopher's explicit rule.
+    # A repair-card subject counts against its root's incident.
     _cap = repair_attempt_cap()
-    if attempt > _cap:
+    _root, _used = _incident_repair_count(conn, subject_id)
+    if _used >= _cap:
         _defer_repair_pending_recurrence(
-            conn, subject_id, fingerprint=fingerprint,
-            attempts=attempt - 1, cap=_cap, cause=cause_text,
+            conn, _root, fingerprint=fingerprint,
+            attempts=_used, cap=_cap, cause=cause_text,
         )
         return None
     prev_start = _latest_event_payload(conn, subject_id, "repair_started")
@@ -5621,14 +5648,14 @@ def route_standalone_review_fail(
     # Five-attempt cap (Christopher 2026-11-04): this path opens paid repairs
     # without going through _open_auto_repair, so it applies the same cap.
     cap = repair_attempt_cap()
-    attempts = len(_repair_ids_for_subject(conn, subject_id))
+    root_id, attempts = _incident_repair_count(conn, subject_id)
     if attempts >= cap:
         _defer_repair_pending_recurrence(
-            conn, subject_id, fingerprint=_error_fingerprint(reason_text),
+            conn, root_id, fingerprint=_error_fingerprint(reason_text),
             attempts=attempts, cap=cap, cause=reason_text,
         )
         return False, (
-            f"{subject_id!r} has used its {cap} repair attempts; deferred "
+            f"{root_id!r} has used its {cap} repair attempts; deferred "
             "pending recurrence. No repair opened and nothing marked verified. "
             "Block this review with the finding so it stays on record."
         )
