@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -13,7 +14,7 @@ MARKER = "gh" + "p_" + "FAKEfake0000"
 
 
 @pytest.mark.platforms("linux")
-@pytest.mark.parametrize("failing", ["fetch", "rev-list", "status"])
+@pytest.mark.parametrize("failing", ["fetch", "rev-list", "status", "fetch-grace", "status-long"])
 def test_failure_capture_is_complete_and_masked(tmp_path: Path, failing: str) -> None:
     git = shutil.which("git")
     repo = tmp_path / "repo"
@@ -30,11 +31,11 @@ def test_failure_capture_is_complete_and_masked(tmp_path: Path, failing: str) ->
     shim = tmp_path / "bin"
     shim.mkdir()
     (shim / "git").write_text(f"""#!/bin/bash
-fail() {{ echo "fatal: https://user:{MARKER}@github.com/Org/repo token {MARKER}" >&2; exit "$1"; }}
+fail() {{ [ {failing} = status-long ] && printf 'x%.0s' {{1..900}} >&2; echo "fatal: https://user:{MARKER}@github.com/Org/repo token {MARKER}" >&2; exit "$1"; }}
 case " $* " in
-  *" fetch "*) [ {failing} = fetch ] && fail 41; exit 0 ;;
+  *" fetch "*) case {failing} in fetch*) fail 41 ;; esac; exit 0 ;;
   *" rev-list "*) [ {failing} = rev-list ] && fail 42 ;;
-  *" status "*) [ {failing} = status ] && fail 43 ;;
+  *" status "*) case {failing} in status*) fail 43 ;; esac ;;
 esac
 exec {git} "$@"
 """)
@@ -54,14 +55,21 @@ exec {git} "$@"
         "DRIFT_FETCH_FAIL_MIN_AGE": "0",
         "DRIFT_FETCH_GRACE": "0",
     }
+    if failing == "fetch-grace":
+        (state / "last-ok").mkdir(parents=True)
+        (state / "last-ok" / str(repo).replace("/", "_")).write_text(str(int(time.time())))
+        env["DRIFT_FETCH_GRACE"] = "3600"
     done = subprocess.run(
         ["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=90, check=False)
 
     logged = "".join(p.read_text() for p in state.rglob("*") if p.is_file())
     seen = done.stdout + done.stderr + logged
     assert MARKER not in seen
-    expected = {"fetch": "41", "rev-list": "42", "status": "43"}[failing]
+    expected = {"fetch": "41", "rev-list": "42", "status": "43",
+                "fetch-grace": "41", "status-long": "43"}[failing]
     assert expected in seen
-    if failing == "fetch":
+    if failing == "status-long":
+        assert "git status exit 43" in (state / "fetch-failures.log").read_text()
+    if failing.startswith("fetch"):
         assert "operation=git-fetch-routes" in logged
         assert "https0:41" in logged

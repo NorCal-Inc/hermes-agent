@@ -106,3 +106,19 @@ def test_release_refuses_card_that_is_not_dead_stopped(kanban_home):
 def test_dead_stop_is_irreversible_to_automation():
     assert kb.DISPOSITION_DEAD_STOP in kb.IRREVERSIBLE_DISPOSITIONS
     assert kb.DISPOSITION_DEAD_STOP in kb.VALID_TERMINAL_DISPOSITIONS
+
+
+def test_release_does_not_lift_the_five_attempt_cap(kanban_home, monkeypatch):
+    monkeypatch.setattr(kb, "repair_attempt_cap", lambda: 1)
+    with kb.connect_closing() as conn:
+        tid = _subject(conn)
+        first = kb._open_auto_repair(conn, tid, cause="a", trigger="verification_failed")
+        kb._open_auto_repair(conn, tid, cause="b", trigger="verification_failed",
+                             exclude=(first,))
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET created_at = created_at - 10 WHERE id = ?",
+                         (first,))
+        assert kb.release_dead_stop(conn, tid, by="christopher")
+        assert kb._open_auto_repair(conn, tid, cause="c", trigger="verification_failed") is None
+        assert kb._repair_ids_for_subject(conn, tid) == [first]
+        assert base._events(conn, tid, "repair_deferred_pending_recurrence")
