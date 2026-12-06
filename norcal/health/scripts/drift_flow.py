@@ -5,11 +5,16 @@ Implements ~/.hermes/doctrine/synchronization.md "Drift repair -- alert, repair,
 close" (doctrine 2.37) with Christopher's 2026-10-16 #alerts rules (t_38093000):
 one "drift found, repair started" message per drift, then one "Drift repaired:
 <what> now matches." message when the monitor's own check comes back clean.
-No reminders and no reposts while the same drift stays open. There is no
-attempt cap: if a repair card ends and the drift is still there, a new repair
-card is opened silently, carrying the previous attempt so it must change
-approach. "Needs you" is posted only when no repair card could be opened, or
-when the repair worker records a decision only Christopher can make.
+No reminders and no reposts while the same drift stays open. At most five
+repair cards are opened per episode (Christopher 2026-11-04, t_8350cf47):
+below the cap, a repair card that ends with the drift still there is followed
+silently by a new one carrying the previous attempt, so it must change
+approach. At the cap the episode is deferred pending recurrence (never
+reported fixed): materially new evidence on it is posted once, linked to the
+repair history, and a fresh occurrence after it clears is linked to the
+earlier episode. "Needs you" is posted when no repair card could be opened,
+at the cap, on new evidence for a deferred episode, or when the repair worker
+records a decision only Christopher can make.
 
 A monitor pipes its findings into `process` as tab-separated lines:
     F<TAB>kind<TAB>subject<TAB>detail     one line per finding
@@ -34,6 +39,9 @@ HERMES = os.environ.get("DRIFT_FLOW_HERMES", "/home/chris/.local/bin/hermes")
 KANBAN_DB = os.environ.get("HERMES_KANBAN_DB", str(Path.home() / ".hermes/kanban.db"))
 # Repair card states that mean the repair finished without the drift clearing.
 REPAIR_ENDED = {"done", "archived"}
+# Christopher 2026-11-04 (t_8350cf47): at most five paid repairs per episode,
+# then keep watching and wait for a fresh occurrence.
+REPAIR_ATTEMPT_CAP = 5
 VAULT_DIRTY_SUBJECT = "services/life-wiki/vault"
 VAULT_DIRTY_GRACE_SECONDS = 20 * 60
 
@@ -60,7 +68,7 @@ LABEL = {
 
 
 def now():
-    return datetime.datetime.now(datetime.timezone.utc)
+    return datetime.datetime.now(datetime.UTC)
 
 
 def iso(t):
@@ -68,7 +76,7 @@ def iso(t):
 
 
 def parse(s):
-    return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+    return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.UTC)
 
 
 def load():
@@ -120,6 +128,55 @@ def task_status(task_id):
     return row[0] if row else None
 
 
+def close_task(task_id, why):
+    """Archive a drift repair card the monitor no longer needs (2026-11-15:
+    resolved drifts left 20 orphan cards open forever)."""
+    if not task_id or task_status(task_id) in REPAIR_ENDED or task_status(task_id) is None:
+        return
+    try:
+        subprocess.run([HERMES, "kanban", "comment", task_id, why],
+                       capture_output=True, text=True, timeout=60, check=False)
+        subprocess.run([HERMES, "kanban", "archive", task_id],
+                       capture_output=True, text=True, timeout=60, check=False)
+    except Exception:
+        pass
+
+
+def evidence_sig(kind, detail):
+    """Finding identity with commit ids and counts removed, so churn is not "new"."""
+    text = "".join("#" if c.isdigit() else c for c in str(detail or "").lower())
+    words = ["#" if "#" in w and all(c in "#abcdef.,:;()" for c in w) else w for w in text.split()]
+    return f"{kind}|{' '.join(words)}"
+
+
+def prior_episode(fp):
+    """The most recent closed episode of fp from the ledger, or None."""
+    try:
+        lines = LEDGER.read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    found = None
+    for raw in reversed(lines):
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            continue
+        if row.get("fp") != fp:
+            continue
+        if found is None:
+            if row.get("event") == "resolved":
+                found = {"closed_at": row.get("at"), "kind": row.get("kind"),
+                         "task": row.get("task"), "deferred": bool(row.get("deferred"))}
+                if found["task"]:
+                    return found
+        elif row.get("task"):
+            # Older "resolved" rows carry no task: take it from the episode's earlier rows.
+            found["task"] = row["task"]
+            found["deferred"] = found["deferred"] or row.get("event") == "repair_deferred_pending_recurrence"
+            return found
+    return found
+
+
 def handoff(fp, rec, rerun):
     """Route vault maintenance to the existing OpenAI Hermes worker; retain other lanes."""
     if os.environ.get("DRIFT_FLOW_NO_HANDOFF"):
@@ -134,6 +191,14 @@ def handoff(fp, rec, rerun):
             f"{rec.get('note') or 'none recorded'}. Diagnose why that did not work and use a different "
             "approach; do not repeat the same change.\n\n"
         )
+    prior = rec.get("prior_episode")
+    if prior:
+        retry = (
+            f"RECURRENCE: an earlier episode of this drift closed at {prior.get('closed_at')} "
+            f"(last repair card {prior.get('task') or 'unknown'}"
+            f"{', cause left unresolved at the attempt cap' if prior.get('deferred') else ''}). "
+            "Read it first and compare the fresh evidence (fetch-failures.log).\n\n"
+        ) + retry
     body = retry + (
         f"Drift repair under ~/.hermes/doctrine/synchronization.md, section \"Drift repair -- alert, repair, close\" "
         f"(standing authorization from Christopher, doctrine 2.37). Read that section first, including the step 3 limits.\n\n"
@@ -146,7 +211,7 @@ def handoff(fp, rec, rerun):
         f"3. Record what you did: python3 {me} note --fp '{fp}' --text '<what was done>'\n"
         f"4. Only if a step 3 limit applies (a decision only Christopher can make): python3 {me} human-needed --fp '{fp}' "
         "--text '<what is wrong; what you checked; decision needed; your recommendation>'. "
-        "Otherwise keep diagnosing and repairing; there is no attempt cap.\n"
+        f"Otherwise keep diagnosing and repairing; the monitor opens at most {REPAIR_ATTEMPT_CAP} repair cards per episode.\n"
         f"5. Rerun the monitor so it confirms or delivers the message: {rerun}\n"
         "Do not send Telegram messages yourself; the monitor sends the resolved or human-needed message. "
         "Never print credentials."
@@ -160,7 +225,7 @@ def handoff(fp, rec, rerun):
         lane_args = [] if rec["subject"] == VAULT_DIRTY_SUBJECT else ["--executor-lane", "claude"]
         p = subprocess.run([HERMES, "kanban", "create", title, "--body", body, "--assignee", "default",
                             *lane_args, "--idempotency-key", key, "--max-runtime", "20m",
-                            "--max-retries", "1", "--created-by", "drift-flow", "--json"],
+                            "--max-retries", "1", "--created-by", "drift-flow", "--json"], check=False,
                            env=env, text=True, capture_output=True, timeout=90)
     except Exception as e:
         return None, f"hand-off failed: {type(e).__name__}"
@@ -221,11 +286,26 @@ def process(monitor, rerun, lines):
                 continue
         if rec and not rec.get("pending"):
             # Same drift still open: never repost (t_38093000).
+            before = evidence_sig(rec["kind"], rec.get("detail"))
             if rec["kind"] != f["kind"]:
                 ledger("changed", fp, rec, new_kind=f["kind"], new_detail=f["detail"])
                 rec["kind"] = f["kind"]
             rec["detail"] = f["detail"]
             if rec.get("human_needed"):
+                continue
+            if rec.get("deferred"):
+                # No more paid repairs, but never swallow materially new evidence.
+                seen = rec.setdefault("seen_evidence", [before])
+                sig = evidence_sig(f["kind"], f["detail"])
+                if sig not in seen and len(seen) < 50:
+                    seen.append(sig)
+                    ledger("deferred_new_evidence", fp, rec, task=rec.get("task"),
+                           attempt=rec.get("attempt", 1), first_seen=rec["first_seen"],
+                           deferred_at=rec["deferred"])
+                    out.append(f"⚠️ New evidence on deferred drift: {name(f['subject'])}\n"
+                               f"{LABEL.get(rec['kind'], rec['kind'])}. {f['detail']}\n"
+                               f"Earlier episode open since {rec['first_seen']}, last repair task {rec.get('task')}. "
+                               "Not fixed; no new paid repair. Needs you.")
                 continue
             if not rec.get("task"):
                 # Earlier hand-off failed (Needs-you already posted): retry.
@@ -239,9 +319,24 @@ def process(monitor, rerun, lines):
                 continue
             if task_status(rec["task"]) in REPAIR_ENDED:
                 # Repair finished but the drift is still here: next repair,
-                # silently, carrying the previous attempt (no cap).
+                # silently, carrying the previous attempt, up to the cap.
+                if rec.get("attempt", 1) >= REPAIR_ATTEMPT_CAP:
+                    # No further paid card. The drift is still active, so say so
+                    # once; the record stays open and is never reported as fixed.
+                    rec["deferred"] = iso(t)
+                    rec["seen_evidence"] = [evidence_sig(rec["kind"], rec["detail"])]
+                    close_task(rec["task"], "drift-flow: repair attempt cap reached; deferred pending recurrence.")
+                    ledger("repair_deferred_pending_recurrence", fp, rec, task=rec["task"],
+                           attempt=rec.get("attempt", 1), disposition="historical cause unresolved; "
+                           "still active; deferred pending recurrence")
+                    out.append(f"⚠️ Drift still active: {name(f['subject'])}\n"
+                               f"{LABEL.get(rec['kind'], rec['kind'])}. {f['detail']}\n"
+                               f"{rec.get('attempt', 1)} repair attempts used; no more will be opened. "
+                               "Cause unresolved, not fixed; the monitor keeps watching. Needs you.")
+                    continue
                 rec["prev_task"] = rec["task"]
                 rec["attempt"] = rec.get("attempt", 1) + 1
+                close_task(rec["prev_task"], "drift-flow: superseded by the next repair attempt.")
                 task, err = handoff(fp, rec, rerun)
                 rec["task"] = task
                 ledger("repair_restarted", fp, rec, task=task, prev_task=rec["prev_task"],
@@ -253,10 +348,13 @@ def process(monitor, rerun, lines):
         first_seen = rec["first_seen"] if rec else iso(t)
         rec = {"monitor": monitor, "subject": f["subject"], "kind": f["kind"], "detail": f["detail"],
                "first_seen": first_seen, "alerted_at": iso(t), "attempt": 1}
+        prior = prior_episode(fp)
+        if prior:
+            rec["prior_episode"] = prior
         task, err = handoff(fp, rec, rerun)
         rec["task"] = task
         state[fp] = rec
-        ledger("detected", fp, rec, task=task, handoff_error=err)
+        ledger("detected", fp, rec, task=task, handoff_error=err, prior_episode=prior)
         tail = f"Repair started (task {task})." if task else \
             f"Repair could NOT start: {err}. Needs you."
         out.append(f"⚠️ Drift found: {name(f['subject'])}\n{LABEL.get(f['kind'], f['kind'])}. {f['detail']}\n{tail}")
@@ -269,7 +367,9 @@ def process(monitor, rerun, lines):
             ledger("settled", fp, rec, duration=duration(rec["first_seen"]))
             del state[fp]
             continue
-        ledger("resolved", fp, rec, duration=duration(rec["first_seen"]))
+        ledger("resolved", fp, rec, duration=duration(rec["first_seen"]),
+               task=rec.get("task"), deferred=bool(rec.get("deferred")))
+        close_task(rec.get("task"), "drift-flow: monitor now sees this drift resolved; card closed.")
         msg = (f"✅ Drift repaired: {name(rec['subject'])} now matches.\n"
                f"Was: {LABEL.get(rec['kind'], rec['kind'])}. Open {duration(rec['first_seen'])}.")
         if rec.get("note"):

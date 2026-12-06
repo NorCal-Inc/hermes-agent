@@ -254,3 +254,25 @@ def test_in_place_request_changes_path_unchanged(kanban_home: Path) -> None:
         assert ok is True
         assert implementer == "builder"
         assert kb.get_task(conn, tid).status in ("ready", "todo")
+
+
+def test_standalone_review_fail_stops_at_the_attempt_cap(
+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(kb, "repair_attempt_cap", lambda: 1)
+    with kb.connect() as conn:
+        subject_id, review_id = _make_standalone_review(conn)
+        ok, _ = kb.route_standalone_review_fail(conn, review_id, reason="defect")
+        assert ok is True
+
+        second = kb.create_task(conn, title="second review", assignee="reviewer")
+        kb.link_tasks(conn, subject_id, second)
+        assert kb.claim_task(conn, second) is not None
+        for _ in range(2):
+            ok, detail = kb.route_standalone_review_fail(conn, second, reason="defect")
+            assert ok is False
+            assert "deferred pending recurrence" in detail
+
+        assert len(kb._repair_ids_for_subject(conn, subject_id)) == 1
+        assert _row(conn, second)["status"] == "running"
+        assert len(_events(conn, subject_id, "repair_deferred_pending_recurrence")) == 1

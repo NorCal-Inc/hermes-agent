@@ -5052,11 +5052,7 @@ def _last_repair_brought_new_change(
 #: fabricates a root cause, marks an unproven repair VERIFIED, or disables
 #: monitoring.
 #:
-#: Enforced only while the board's attempt-budget mode is ``enforce``
-#: (``objective_attempt_budget_enforced``); while the board is in its current
-#: ``advisory`` mode the cap is recorded but does not refuse, per the
-#: operations.md gate-activation policy (unproved non-security workflow
-#: controls stay advisory until proved). This control does not set READY to NO,
+#: The cap refuses in every attempt-budget mode. It does not set READY to NO,
 #: lock tools, or block the recovery path: a genuinely fresh occurrence is a
 #: new subject card and starts its own bounded attempt count.
 REPAIR_ATTEMPT_CAP_DEFAULT = 5
@@ -6022,7 +6018,8 @@ def route_standalone_review_fail(
     ``link_tasks`` (both relied on elsewhere) to support nesting.
 
     Never produces ``block_kind='needs_input'`` or any gave-up-to-human
-    state -- this stays entirely inside the no-cap repair loop.
+    state -- this stays inside the repair loop, bounded by the five-attempt
+    cap (:func:`repair_attempt_cap`).
 
     Returns ``(True, repair_task_id)`` on success, or ``(False, detail)`` on
     a refusal where nothing was mutated (e.g. ambiguous parent count).
@@ -6033,7 +6030,7 @@ def route_standalone_review_fail(
     findings_text = str(redact_review_value(findings or "")).strip()
 
     review_row = conn.execute(
-        "SELECT id, title FROM tasks WHERE id = ?", (review_task_id,),
+        "SELECT id, title, current_run_id FROM tasks WHERE id = ?", (review_task_id,),
     ).fetchone()
     if review_row is None:
         return False, "review task not found"
@@ -6066,6 +6063,21 @@ def route_standalone_review_fail(
     # sequentially, outside any transaction this function holds open; see
     # the "Note on atomicity" above for the accepted intermediate-state
     # tradeoff.
+    # Five-attempt cap (Christopher 2026-11-04): this path opens paid repairs
+    # without going through _open_auto_repair, so it applies the same cap.
+    cap = repair_attempt_cap()
+    attempts = len(_repair_ids_for_subject(conn, subject_id))
+    if attempts >= cap:
+        _defer_repair_pending_recurrence(
+            conn, subject_id, fingerprint=_error_fingerprint(reason_text),
+            attempts=attempts, cap=cap, cause=reason_text,
+        )
+        return False, (
+            f"{subject_id!r} has used its {cap} repair attempts; deferred "
+            "pending recurrence. No repair opened and nothing marked verified. "
+            "Block this review with the finding so it stays on record."
+        )
+
     umbrella_id = ensure_operational_error_repairs_umbrella(conn, owner=owner)
     try:
         repair_id = create_repair_task(
@@ -6089,7 +6101,12 @@ def route_standalone_review_fail(
     # Gate the review card on the repair using the SAME dependency
     # mechanism every other "wait for X, then auto-promote" relationship
     # in this codebase already uses.
-    link_tasks(conn, repair_id, review_task_id)
+    # The review card is still running this very review: name its run so
+    # link_tasks accepts gating it.
+    link_tasks(
+        conn, repair_id, review_task_id,
+        expected_child_run_id=review_row["current_run_id"],
+    )
 
     # _end_run/_append_event do not manage their own transactions (both are
     # documented as "called from within an already-open txn"), so this is

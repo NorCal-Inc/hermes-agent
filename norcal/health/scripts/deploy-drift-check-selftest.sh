@@ -20,6 +20,7 @@ set -uo pipefail
 
 SCRIPT="$(dirname "$0")/deploy-drift-check.sh"
 WORK="$(mktemp -d)"
+export DRIFT_STATE_DIR="$WORK/state"; mkdir -p "$DRIFT_STATE_DIR"; export DRIFT_FETCH_FAIL_STREAK=1 DRIFT_FETCH_FAIL_MIN_AGE=0; export DRIFT_SSH22_TRIES=4 DRIFT_SSH22_NOSLEEP=1  # t_4116fd46 a18: bound retry sleeps (case5 needs >=3)
 trap 'rm -rf "$WORK"' EXIT
 
 fail() { echo "FAIL: $1" >&2; exit 1; }
@@ -130,5 +131,79 @@ case "$out" in
 esac
 [ "$rc" -eq 0 ] || fail "case3: expected exit 0 (default, non-strict), got $rc"
 echo "PASS: real ahead/behind divergence -> DRIFT"
+
+# ---------------------------------------------------------------------------
+# Case 4: debounce + recovery + reset. With DRIFT_FETCH_FAIL_STREAK=2 a single
+# permission failure is logged and counted but not alerted (silent); the next
+# successful run removes the streak counter and records last-ok, verdict CLEAN.
+# ---------------------------------------------------------------------------
+repo4="$WORK/case4-repo"
+mkdir -p "$repo4"
+_git "$repo4" init -q
+echo a > "$repo4/a.txt"
+_git "$repo4" add a.txt
+_git "$repo4" commit -q -m one
+bare4="$WORK/case4-bare.git"
+git clone -q --bare "$repo4" "$bare4"
+_git "$repo4" remote add origin "$bare4"
+key="$(printf '%s' "${repo4#$HOME/}" | tr -c 'A-Za-z0-9._-' '_')"
+sf="$DRIFT_STATE_DIR/fail-streak/$key"
+out="$(DRIFT_SERVICES="case4:$repo4:main" DRIFT_HEARTBEAT="$WORK/case4.json" DRIFT_FETCH_FAIL_STREAK=2 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 bash "$SCRIPT")"
+[ -z "$out" ] || fail "case4: first failure must be debounced (silent), got: $out"
+[ "$(cut -d" " -f1 "$sf" 2>/dev/null)" = "1" ] || fail "case4: expected streak counter 1 after first failure"
+out="$(DRIFT_SERVICES="case4:$repo4:main" DRIFT_HEARTBEAT="$WORK/case4.json" DRIFT_FETCH_FAIL_STREAK=2 bash "$SCRIPT")"
+[ -z "$out" ] || fail "case4: recovery run must be silent, got: $out"
+[ ! -e "$sf" ] || fail "case4: successful fetch must reset the streak counter"
+[ -f "$DRIFT_STATE_DIR/last-ok/$key" ] || fail "case4: successful fetch must record last-ok"
+verdict="$(python3 -c "import json;print(json.load(open('$WORK/case4.json'))['verdict'])")"
+[ "$verdict" = "CLEAN" ] || fail "case4: expected CLEAN after recovery, got $verdict"
+# Case 4b (t_468049f3 attempt 9): back-to-back failing runs reach the streak count but must stay
+# silent until failures span DRIFT_FETCH_FAIL_MIN_AGE; once aged, the alert fires.
+for _i in 1 2; do
+  out="$(DRIFT_SERVICES="case4:$repo4:main" DRIFT_HEARTBEAT="$WORK/case4.json" DRIFT_FETCH_FAIL_STREAK=2 DRIFT_FETCH_FAIL_MIN_AGE=600 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 bash "$SCRIPT")"
+  [ -z "$out" ] || fail "case4b: rapid repeated failures must stay silent inside the min-age window, got: $out"
+done
+echo "3 $(( $(date +%s) - 700 ))" > "$sf"
+out="$(DRIFT_SERVICES="case4:$repo4:main" DRIFT_HEARTBEAT="$WORK/case4.json" DRIFT_FETCH_FAIL_STREAK=2 DRIFT_FETCH_FAIL_MIN_AGE=600 GIT_TEST_ASSUME_DIFFERENT_OWNER=1 bash "$SCRIPT")"
+[ -n "$out" ] || fail "case4b: failures older than min-age must alert"
+printf '%s\n' "$out" | grep -Eq '^\[(PERMISSION|FETCH FAILED)\] case4 ' || fail "case4b: alert must be a [PERMISSION]/[FETCH FAILED] line naming case4, got: $out"
+rm -f "$sf"
+echo "PASS: debounce, recovery and streak reset"
+echo "PASS: time-floor debounce (rapid reruns silent, aged streak alerts)"
+
+# ---------------------------------------------------------------------------
+# Case 5: the ORIGINAL alert cause -- GitHub SSH answering "Permission denied
+# (publickey)" on some connections. A stub ssh (GIT_SSH_COMMAND) rejects the first
+# two connections with that exact message, then serves the local bare repo. The
+# in-run retry must absorb it: silent, CLEAN, route logged as ssh22-after-retry r22>=1.
+# ---------------------------------------------------------------------------
+repo5="$WORK/case5-repo"
+mkdir -p "$repo5"
+_git "$repo5" init -q
+echo a > "$repo5/a.txt"
+_git "$repo5" add a.txt
+_git "$repo5" commit -q -m one
+bare5="$WORK/case5-bare.git"
+git clone -q --bare "$repo5" "$bare5"
+_git "$repo5" remote add origin "git@github-stub:case5.git"
+stub="$WORK/stub-ssh.sh"; cnt="$WORK/stub-count"; echo 0 > "$cnt"
+cat > "$stub" <<STUB
+#!/bin/bash
+n=\$(( \$(cat "$cnt") + 1 )); echo \$n > "$cnt"
+if [ \$n -le 2 ]; then
+  echo "git@github.com: Permission denied (publickey)." >&2
+  echo "fatal: Could not read from remote repository." >&2
+  exit 128
+fi
+exec git-upload-pack "$bare5"
+STUB
+chmod +x "$stub"
+out="$(GIT_SSH_COMMAND="$stub" DRIFT_SERVICES="case5:$repo5:main" DRIFT_HEARTBEAT="$WORK/case5.json" DRIFT_FETCH_FAIL_STREAK=1 bash "$SCRIPT")"
+[ "$(cat "$cnt")" -ge 3 ] || fail "case5: stub ssh was not exercised past the rejections (count=$(cat "$cnt"))"
+[ -z "$out" ] || fail "case5: transient publickey rejection must be absorbed silently, got: $out"
+verdict="$(python3 -c "import json;print(json.load(open('$WORK/case5.json'))['verdict'])")"
+[ "$verdict" = "CLEAN" ] || fail "case5: expected CLEAN after publickey retry, got $verdict"
+grep -q 'route=ssh22-after-retry.*r22=[1-9]' "$DRIFT_STATE_DIR/fetch-outcomes.log" || fail "case5: expected route=ssh22-after-retry r22>=1 in fetch-outcomes.log"
+echo "PASS: transient SSH publickey rejection absorbed by retry"
 
 echo "ALL PASS"

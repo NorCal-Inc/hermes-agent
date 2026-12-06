@@ -27,7 +27,7 @@ class TestDriftFlowUsage(unittest.TestCase):
         self.mod.HERMES = str(stub)
         self.status = {}
         self.mod.task_status = lambda tid: self.status.get(tid)
-        self.clock = dt.datetime(2026,10,14,20,tzinfo=dt.timezone.utc)
+        self.clock = dt.datetime(2026,10,14,20,tzinfo=dt.UTC)
         self.env = patch.dict(os.environ, {}, clear=False)
         self.env.start()
         os.environ.pop("DRIFT_FLOW_NO_HANDOFF", None)
@@ -98,7 +98,7 @@ class TestDriftFlowUsage(unittest.TestCase):
                                        "C\thermes/repos/acme\n"], 60), "")
         rec = self.mod.load()["sync:hermes/repos/acme"]
         self.assertEqual((rec["kind"], rec["task"]), ("diverged", "t_test"))
-    def test_failed_repair_starts_new_repair_silently_no_cap(self):
+    def test_failed_repair_starts_new_repair_silently_below_cap(self):
         self.process(self.behind())
         first_key = self.argv()[self.argv().index("--idempotency-key")+1]
         # Repair card is still working: no new card.
@@ -119,6 +119,58 @@ class TestDriftFlowUsage(unittest.TestCase):
             self.assertEqual(self.mod.load()["sync:hermes/repos/acme"]["attempt"], n)
         self.assertEqual(len(keys), 4)
         self.assertIn("Drift repaired: acme now matches.", self.process(self.clean(), 300))
+    def test_five_attempt_cap_defers_once_and_fresh_occurrence_reopens(self):
+        self.process(self.behind())
+        for n in range(2, 6):
+            self.status["t_test"] = "done"
+            self.assertEqual(self.process(self.behind(), n * 60), "")
+        (self.root/"argv.json").unlink()
+        out = self.process(self.behind(), 600)
+        self.assertIn("Drift still active: acme", out)
+        self.assertIn("not fixed", out)
+        # Unchanged evidence: no card, no message, no second disposition.
+        for secs in (660, 25*3600):
+            self.assertEqual(self.process(self.behind(), secs), "")
+        self.assertFalse((self.root/"argv.json").exists())
+        rows = [json.loads(l) for l in self.mod.LEDGER.read_text().splitlines()]
+        self.assertEqual([r["event"] for r in rows].count("repair_deferred_pending_recurrence"), 1)
+        self.assertEqual(self.mod.load()["sync:hermes/repos/acme"]["attempt"], 5)
+        # Clears, then recurs: captured as a new episode with a new repair card.
+        self.process(self.clean(), 26*3600)
+        self.assertIn("Repair started", self.process(self.behind(), 27*3600))
+        self.assertTrue((self.root/"argv.json").exists())
+    def defer(self):
+        self.process(self.behind())
+        for n in range(2, 6):
+            self.status["t_test"] = "done"
+            self.process(self.behind(), n * 60)
+        self.process(self.behind(), 600)
+    def test_deferred_drift_surfaces_materially_new_evidence_once(self):
+        self.defer()
+        (self.root/"argv.json").unlink()
+        def failed(text):
+            return ["F\tbehind\thermes/repos/acme\t"+text+"\n", "C\thermes/repos/acme\n"]
+        # Only counts or SHAs moved: not new evidence.
+        self.assertEqual(self.process(failed("9 commit(s) behind origin/main"), 660), "")
+        out = self.process(failed("diverged: remote history rewritten"), 720)
+        self.assertIn("New evidence on deferred drift", out)
+        self.assertIn("t_test", out)
+        self.assertEqual(self.process(failed("diverged: remote history rewritten"), 780), "")
+        self.assertFalse((self.root/"argv.json").exists())
+    def test_recurrence_after_deferral_links_the_earlier_episode(self):
+        self.defer()
+        self.process(self.clean(), 900)
+        self.process(self.behind(), 960)
+        body = self.argv()[self.argv().index("--body")+1]
+        self.assertIn("RECURRENCE", body)
+        self.assertIn("t_test", body)
+        self.assertIn("unresolved at the attempt cap", body)
+    def test_other_active_failure_still_escalates_while_one_is_deferred(self):
+        self.defer()
+        (self.root/"argv.json").unlink()
+        out = self.process(self.behind()[:1] + ["F\tahead\tcompany/checkout\tunpushed commit\n", "C\thermes/repos/acme\n", "C\tcompany/checkout\n"], 660)
+        self.assertIn("checkout", out)
+        self.assertTrue((self.root/"argv.json").exists())
     def test_repair_that_cannot_start_posts_one_needs_you(self):
         os.environ["DRIFT_FLOW_NO_HANDOFF"] = "1"
         out = self.process(self.behind())
@@ -133,7 +185,7 @@ class TestDriftFlowUsage(unittest.TestCase):
         self.process(self.behind())
         body = self.argv()[self.argv().index("--body")+1]
         self.assertNotIn("If you cannot resolve it", body)
-        self.assertIn("no attempt cap", body)
+        self.assertIn("at most 5 repair cards", body)
     def mark(self, fp, field, text, seconds):
         buf = io.StringIO()
         with patch.object(self.mod, "now", return_value=self.clock+dt.timedelta(seconds=seconds)), contextlib.redirect_stdout(buf):
