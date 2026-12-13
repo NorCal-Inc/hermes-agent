@@ -3337,6 +3337,10 @@ def _build_cli_parser():
     from hermes_cli.send_cmd import register_send_subparser
     register_send_subparser(subparsers)
 
+    # Local alert inbox: the file local Erika reads instead of Discord.
+    from hermes_cli.subcommands.alerts import build_alerts_parser
+    build_alerts_parser(subparsers)
+
     build_login_parser(subparsers, cmd_login=cmd_login)
     build_logout_parser(subparsers, cmd_logout=cmd_logout)
     build_auth_parser(subparsers, cmd_auth=cmd_auth)

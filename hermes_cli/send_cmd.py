@@ -191,8 +191,49 @@ def _load_hermes_env() -> None:
             target[key] = str(val)
 
 
+def _build_alert_metadata(args: argparse.Namespace) -> Optional[dict]:
+    """Assemble the opt-in alert envelope for ``--alert-*`` flags, or None.
+
+    Opt-in only: without ``--alert-level`` a send is exactly what it was before
+    the alert inbox existed. Validation failures are usage errors (exit 2).
+    """
+    level = getattr(args, "alert_level", None)
+    entity = (getattr(args, "alert_entity", None) or "").strip()
+    other_flags = any([
+        getattr(args, "alert_code", None), getattr(args, "alert_lane", None),
+        getattr(args, "alert_source", None), getattr(args, "alert_summary", None),
+        getattr(args, "alert_evidence", None), getattr(args, "alert_action", None),
+        getattr(args, "alert_dry_run", False),
+    ])
+    if level is None:
+        if entity or other_flags:
+            _fail("hermes send: --alert-entity/--alert-* require --alert-level N (0-4).", _USAGE_EXIT)
+        return None
+    if not entity:
+        _fail("hermes send: --alert-level requires --alert-entity ENTITY.", _USAGE_EXIT)
+    try:
+        level_int = int(level)
+    except (TypeError, ValueError):
+        _fail(f"hermes send: --alert-level must be an integer 0-4 (got {level!r}).", _USAGE_EXIT)
+        raise SystemExit(_USAGE_EXIT)  # pragma: no cover - _fail exits
+    if not 0 <= level_int <= 4:
+        _fail(f"hermes send: --alert-level must be 0-4 (got {level_int}).", _USAGE_EXIT)
+    return {
+        "level": level_int,
+        "entity": entity,
+        "code": getattr(args, "alert_code", None),
+        "lane": getattr(args, "alert_lane", None),
+        "source": getattr(args, "alert_source", None),
+        "summary": getattr(args, "alert_summary", None),
+        "evidence": getattr(args, "alert_evidence", None),
+        "action": getattr(args, "alert_action", None),
+        "dry_run": bool(getattr(args, "alert_dry_run", False)),
+    }
+
+
 def cmd_send(args: argparse.Namespace) -> None:
     """Entry point wired into the top-level argparse dispatcher."""
+    alert_metadata = _build_alert_metadata(args)
     _load_hermes_env()  # the downstream gateway config loader reads credentials from os.environ
     if getattr(args, "list_targets", False):  # --list short-circuits everything else
         # `hermes send --list telegram` lands "telegram" in the `message` positional.
@@ -236,6 +277,11 @@ def cmd_send(args: argparse.Namespace) -> None:
     tool_args = {"action": "send", "target": target, "message": message}
     if mentions:
         tool_args["mentions"] = mentions
+    if alert_metadata:
+        # Opt-in alert envelope. The outbound target and message text are untouched:
+        # the inbox hook in tools/send_message_tool._handle_send owns the one
+        # decision that pairs the inbox line with the Discord post.
+        tool_args["alert"] = alert_metadata
     result = send_message_tool(tool_args)
     sys.exit(_emit_result(result, json_mode=getattr(args, "json", False), quiet=getattr(args, "quiet", False)))
 
@@ -259,6 +305,26 @@ _SEND_ARGUMENTS = (
                             help="List available targets. Optional positional filter: `hermes send --list telegram`.")),
     (("-q", "--quiet"), dict(action="store_true", default=False, help="Suppress stdout on success (exit code only).")),
     (("--json",), dict(action="store_true", default=False, help="Emit raw JSON result instead of human-readable output.")),
+    # -- alert inbox (additive, opt-in) -------------------------------------
+    (("--alert-level",), dict(dest="alert_level", type=int, default=None, metavar="N", help=(
+        "Record this send in the local alert inbox at severity N (0-4, doctrine/escalation.md). "
+        "Level 0/1 are recorded but never posted; duplicates within 24h are suppressed."))),
+    (("--alert-entity",), dict(dest="alert_entity", metavar="ENTITY", default=None, help=(
+        "Affected entity or company lane for the alert record (required with --alert-level)."))),
+    (("--alert-code",), dict(dest="alert_code", metavar="CODE", default=None, help=(
+        "Stable issue code used for 24h dedupe (default: derived from the summary)."))),
+    (("--alert-lane",), dict(dest="alert_lane", metavar="LANE", default=None, help=(
+        "company_lane field for the record (default: the entity)."))),
+    (("--alert-source",), dict(dest="alert_source", metavar="COMPONENT", default=None, help=(
+        "Source component for the record (default: hermes-send:<platform>)."))),
+    (("--alert-summary",), dict(dest="alert_summary", metavar="SENTENCE", default=None, help=(
+        "One-sentence summary (default: the subject or first line of the message)."))),
+    (("--alert-evidence",), dict(dest="alert_evidence", metavar="POINTER", default=None, help=(
+        "Evidence pointer (file, fingerprint, URL) — never raw content."))),
+    (("--alert-action",), dict(dest="alert_action", metavar="ACTION", default=None, help=(
+        "Recommended action recorded for Erika."))),
+    (("--alert-dry-run",), dict(dest="alert_dry_run", action="store_true", default=False, help=(
+        "Record the alert in the inbox and post nothing (safe synthetic test)."))),
 )
 
 

@@ -268,6 +268,16 @@ def _handle_send(args):
     if _relay_denial:
         return tool_error(_relay_denial)
 
+    # --- HERMES-ALERT-INBOX (single choke point) ---------------------------
+    # Every Hermes-originated alert passes here: `hermes send` (CLI scripts,
+    # cron, the health controller) and the send_message tool. The inbox line is
+    # planned from the same call that posts, so the two cannot diverge. Opt-in
+    # alerts (args["alert"]) may be withheld by policy (level 0/1, dry run, 24h
+    # duplicate); auto-detected legacy alerts never change the outbound send.
+    alert_plan = _alert_inbox_plan(args, platform_name, chat_id, thread_id, cleaned_message)
+    if alert_plan and alert_plan.get("decision_action") == "skip":
+        return json.dumps(_alert_inbox_skip(alert_plan))
+
     try:
         from model_tools import _run_async
         # Only custom plugin handlers receive the complete typed request. ``mentions`` is only for platforms
@@ -296,9 +306,43 @@ def _handle_send(args):
             result["media_dropped"] = media_dropped
         if isinstance(result, dict) and "error" in result:
             result["error"] = _sanitize_error_text(result["error"])
+        _alert_inbox_finish(alert_plan, result)
         return json.dumps(result)
     except Exception as e:
         return json.dumps(_error(f"Send failed: {e}"))
+
+
+def _alert_inbox_plan(args, platform_name, chat_id, thread_id, message):
+    """HERMES-ALERT-INBOX hook: plan the inbox record for this send, or None.
+
+    The inbox is an observability surface, never a dependency: any failure here
+    degrades to "no record", never to a refused or altered Discord delivery.
+    """
+    try:
+        from hermes_cli.alert_inbox import plan_for_send
+        return plan_for_send(args, platform_name, chat_id, thread_id, message)
+    except Exception as exc:  # pragma: no cover - defensive by design
+        logger.debug("alert inbox plan failed (send unaffected): %s", exc)
+        return None
+
+
+def _alert_inbox_skip(plan):
+    """HERMES-ALERT-INBOX hook: JSON result for an alert withheld by policy."""
+    try:
+        from hermes_cli.alert_inbox import skip_result
+        return skip_result(plan)
+    except Exception as exc:  # pragma: no cover - defensive by design
+        logger.debug("alert inbox skip failed: %s", exc)
+        return {"success": True, "skipped": True, "reason": "alert_inbox_error"}
+
+
+def _alert_inbox_finish(plan, result):
+    """HERMES-ALERT-INBOX hook: record the outcome of a send that happened."""
+    try:
+        from hermes_cli.alert_inbox import finish_send
+        finish_send(plan, result)
+    except Exception as exc:  # pragma: no cover - defensive by design
+        logger.debug("alert inbox finish failed (send already delivered): %s", exc)
 
 
 def _platform_enum(platform_name):
