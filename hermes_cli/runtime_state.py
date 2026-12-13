@@ -8,6 +8,7 @@ from contextlib import contextmanager, suppress
 import hashlib
 import json
 import logging
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -45,8 +46,18 @@ def runtime_lock(project: Path, *, timeout: float | None = INSTALL_LOCK_TIMEOUT_
     cannot be skipped pass ``timeout=None`` — an install the user asked for is theirs to wait on.
     """
     state = install_state_dir(project)
-    state.mkdir(parents=True, exist_ok=True)
-    fd = os.open(state / ".install.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        state.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if not state.is_dir():
+            raise
+    try:
+        fd = os.open(state / ".install.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        # Read-only state dir (verifier sandbox): flock works on a read-only fd.
+        if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+            raise
+        fd = os.open(state / ".install.lock", os.O_RDONLY)
     try:
         if not _lock(fd, wait=True, timeout=timeout):
             LOG.warning(
@@ -147,27 +158,48 @@ def lease_generation(environment: Path) -> Callable[[], None]:
 
 
 def lease_directory(generation: Path) -> Callable[[], None]:
-    """Pin a lease-managed generation directory for this process's lifetime."""
+    """Pin a lease-managed generation directory for this process's lifetime.
+
+    A read-only or otherwise unwritable install tree (a verifier sandbox, an ``EROFS``
+    mount, a root-owned generation under a normal user) degrades to "no lease" with one
+    warning instead of failing the process. A read-only command such as
+    ``hermes alerts inbox`` must never die because it could not write a lease: nothing can
+    be collected from a filesystem nobody can write (the collector needs ``runtime_lock``,
+    which writes the same tree, and ``_prune_unlocked_leases`` treats an unopenable lease
+    file as held).
+    """
     if not (generation / ".lease-managed").is_file():
         return lambda: None  # Generations produced before leases stay conservatively retained.
     leases = generation / ".leases"
-    leases.mkdir(exist_ok=True)
-    _prune_unlocked_leases(leases)
-    while True:
-        lease = leases / uuid.uuid4().hex
-        fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        try:
-            _lock(fd, wait=True)
-        except BaseException:
+    fd: int | None = None
+    try:
+        leases.mkdir(exist_ok=True)
+        _prune_unlocked_leases(leases)
+        while True:
+            lease = leases / uuid.uuid4().hex
+            fd = os.open(lease, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                _lock(fd, wait=True)
+            except BaseException:
+                os.close(fd)
+                fd = None
+                raise
+            # Create and flock are two syscalls; a peer's prune (pm workers and launch run
+            # outside ``runtime_lock``) can lock-and-unlink the file in between, and we would
+            # then hold an unlinked inode invisible to every collector. The pruner only
+            # unlinks while holding the lock, so once we hold it the path is either still
+            # ours or already gone for good.
+            if lease.exists():
+                break
             os.close(fd)
-            raise
-        # Create and flock are two syscalls; a peer's prune (pm workers and launch run outside
-        # ``runtime_lock``) can lock-and-unlink the file in between, and we would then hold an
-        # unlinked inode invisible to every collector. The pruner only unlinks while holding the
-        # lock, so once we hold it the path is either still ours or already gone for good.
-        if lease.exists():
-            break
-        os.close(fd)
+            fd = None
+    except OSError as exc:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+        LOG.warning("cannot lease %s (%s: %s); continuing unleased (read-only use)",
+                    generation, exc.__class__.__name__, exc)
+        return lambda: None
 
     def release() -> None:
         atexit.unregister(release)

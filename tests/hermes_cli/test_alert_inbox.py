@@ -181,9 +181,81 @@ def test_summary_is_one_bounded_sentence(_isolated_inbox):
 
 
 def test_evidence_pointer_never_carries_a_body(_isolated_inbox):
+    """A pointer is an address. Raw output is replaced, never truncated and kept."""
     record = _record(evidence_pointer="traceback line 1\nTraceback (most recent call last): boom")
-    assert "\n" not in record["record"]["evidence_pointer"]
-    assert record["record"]["evidence_pointer"] == "traceback line 1"
+    pointer = record["record"]["evidence_pointer"]
+    assert "\n" not in pointer
+    assert pointer == "message:hermes_send_discord"  # replaced, not persisted
+    raw = _record(code="raw_log_probe", evidence_pointer="ERROR: synthetic raw log body")
+    assert raw["record"]["evidence_pointer"] == "message:hermes_send_discord"
+    assert "synthetic raw log body" not in json.dumps(raw["record"])
+    assert "Traceback" not in json.dumps(record["record"])
+
+
+def test_pointer_shapes_are_preserved(_isolated_inbox):
+    expected = {
+        "fingerprint:abc123": "fingerprint:abc123",
+        "discord:1560498522803937310:m42": "discord:1560498522803937310:m42",
+        "/var/log/hermes/alert.log": "/var/log/hermes/alert.log",
+        "logs/backup.log:42": "logs/backup.log:42",
+        # an address that contains an email is still an address, with the local part masked
+        "mail:jane.doe@example.com": "mail:j***@example.com",
+        "https://example.test/incident/7": "https://example.test/incident/7",
+        # the health controller's own pointer: one value plus one short annotation
+        "fingerprint:9f2c1ab0d34e (health-controller state)": "fingerprint:9f2c1ab0d34e (health-controller state)",
+    }
+    for index, (pointer, want) in enumerate(expected.items()):
+        record = _record(code=f"pointer_probe_{index}", evidence_pointer=pointer)
+        assert record["record"]["evidence_pointer"] == want, pointer
+
+
+def test_content_wearing_a_scheme_is_not_a_pointer(_isolated_inbox):
+    """A scheme prefix does not launder a log line into an address."""
+    for index, content in enumerate((
+        "log:ERROR disk full on hermes-core-01",
+        "https://example.test/boom ERROR at line 9",
+        "log:panic nil pointer dereference",
+        "trace:at handler.go:42 runtime panic",
+        "log:2026-12-13T17:02:11Z disk quota exceeded uid=1000",
+    )):
+        record = _record(code=f"scheme_content_{index}", evidence_pointer=content)
+        got = record["record"]["evidence_pointer"]
+        assert got == "message:hermes_send_discord", content
+        assert "disk" not in got and "panic" not in got
+
+
+def test_lowercase_and_marked_names_are_redacted(_isolated_inbox):
+    lowered = _record(code="lower_name_probe", summary="customer jane doe cannot log in")
+    assert "jane" not in lowered["record"]["summary"].lower()
+    assert "<redacted-name>" in lowered["record"]["summary"]
+
+    # ops nouns after a marker are not names: the sentence must survive intact
+    ops = _record(code="ops_probe", summary="customer portal login failed after the reset")
+    assert ops["record"]["summary"] == "customer portal login failed after the reset"
+
+    # an entity that carries a marked name is redacted too
+    named_entity = _record(code="entity_probe", entity="Customer Jane Doe",
+                           company_lane="Customer Jane Doe",
+                           summary="Disk usage crossed 90 percent")
+    dumped = json.dumps(named_entity["record"])
+    assert "Jane" not in dumped and "Doe" not in dumped
+    assert "<redacted-name>" in named_entity["record"]["entity"]
+
+
+
+def test_customer_identifiers_are_redacted_or_refused(_isolated_inbox):
+    marked = _record(summary="Synthetic Customer Jane Doe cannot log in")
+    assert "Jane" not in json.dumps(marked["record"])
+    assert "<redacted-name>" in marked["record"]["summary"]
+
+    bare = _record(code="invoice_probe", summary="Invoice for Jane Doe is overdue")
+    assert "Jane" not in json.dumps(bare["record"])
+    # refused: the whole sentence is replaced by a neutral one
+    assert bare["record"]["summary"] == "level 2 alert for orion_formation_services"
+
+    phone = _record(code="phone_probe", summary="Callback on 555-867-5309 requested")
+    assert "555-867-5309" not in json.dumps(phone["record"])
+    assert "<redacted-phone>" in phone["record"]["summary"]
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +403,182 @@ def test_legacy_health_alert_is_mirrored_without_changing_the_send(_isolated_inb
 def test_plain_message_plans_nothing(_isolated_inbox):
     assert inbox.plan_for_send({"action": "send"}, "discord", "1", None, "hello there") is None
     assert not _isolated_inbox.exists()
+
+
+# ---------------------------------------------------------------------------
+# Atomic decision: the claim is committed BEFORE the transport may post
+# ---------------------------------------------------------------------------
+
+
+def test_claim_is_committed_before_the_transport_may_post(_isolated_inbox):
+    plan = _plan()
+    assert plan["decision_action"] == "send"
+    rows = _lines(_isolated_inbox)
+    assert len(rows) == 1 and rows[0]["post_status"] == inbox.POST_PENDING  # claim, pre-post
+
+    second = _plan()  # same stable id, decided while the first send is in flight
+    assert second["decision_action"] == "skip"
+    assert second["skip_reason"] == inbox.POST_DUPLICATE
+
+    inbox.finish_send(plan, {"success": True, "message_id": "m1"})
+    rows = _lines(_isolated_inbox)
+    assert len(rows) == 1  # one row per decision, not one per phase
+    assert rows[0]["post_status"] == "posted"
+    assert rows[0]["not_posted"] is False
+    assert rows[0]["discord_post_ref"] == "discord:1560498522803937310:m1"
+
+
+def test_concurrent_same_id_sends_post_once(_isolated_inbox, tmp_path):
+    """Regression for the overlapping-send race: one post, one committed row."""
+    import multiprocessing as mp
+    import time
+
+    go = tmp_path / "go"
+    posted = tmp_path / "posted.txt"
+    payload = {"level": 2, "entity": "orion_formation_services", "code": "disk_space_low",
+               "summary": "Disk usage crossed 90 percent"}
+    message = "[ORION] | Level 2 | Disk usage crossed 90 percent"
+
+    def child(name: str) -> None:
+        while not go.exists():
+            time.sleep(0.002)
+        from hermes_cli import alert_inbox as child_inbox
+
+        plan = child_inbox.plan_for_send({"alert": dict(payload)}, "discord",
+                                          "1560498522803937310", None, message)
+        if plan and plan.get("decision_action") == "send":
+            with open(posted, "a", encoding="utf-8") as fh:
+                fh.write(name + "\n")
+            time.sleep(0.25)  # transport latency: the exact window the old code lost
+            child_inbox.finish_send(plan, {"success": True, "message_id": name})
+
+    procs = [mp.Process(target=child, args=(f"worker-{index}",)) for index in range(2)]
+    for proc in procs:
+        proc.start()
+    go.write_text("go", encoding="utf-8")
+    for proc in procs:
+        proc.join(30)
+
+    assert all(proc.exitcode == 0 for proc in procs)
+    markers = posted.read_text(encoding="utf-8").split() if posted.exists() else []
+    rows = _lines(_isolated_inbox)
+    assert len(markers) == 1, markers  # exactly one platform post
+    assert len(rows) == 1, rows  # exactly one committed row
+    assert rows[0]["post_status"] == "posted"
+    assert rows[0]["discord_post_ref"] == f"discord:1560498522803937310:{markers[0]}"
+
+
+def test_legacy_duplicate_still_posts_and_is_recorded(_isolated_inbox):
+    """Order is explicit: duplicate first, then the decision; a legacy repeat still posts."""
+    message = ("[health] disk_space DEGRADED\n\ninvariant: disk_space\nsubject: hermes-core-01\n"
+               "fingerprint: d41d8cd98f00b204\n")
+    first = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+    assert first["decision_action"] == "mirror"
+    inbox.finish_send(first, {"success": True, "message_id": "m1"})
+
+    second = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+    assert second["decision_action"] == "mirror"  # existing caller delivery never changes
+    assert second["skip_reason"] == inbox.POST_DUPLICATE_MIRROR
+    inbox.finish_send(second, {"success": True, "message_id": "m2"})
+
+    rows = _lines(_isolated_inbox)
+    assert [row["post_status"] for row in rows] == ["posted", "duplicate-mirror"]
+    assert all(row["not_posted"] is False for row in rows)
+    # one row per send, and the mirror row records the post it made
+    assert rows[1]["discord_post_ref"] == "discord:1:m2"
+
+
+def test_overlapping_legacy_mirrors_each_close_their_own_row(_isolated_inbox):
+    """Two mirrors of the same id must not collapse into one row (ref collision)."""
+    message = ("[health] disk_space DEGRADED\n\ninvariant: disk_space\nsubject: hermes-core-01\n"
+               "fingerprint: d41d8cd98f00b204\n")
+    seed = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+    inbox.finish_send(seed, {"success": True, "message_id": "m0"})
+    first = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+    second = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+    assert first["decision_action"] == second["decision_action"] == "mirror"
+    # both in flight at once: rows are written pre-post and must stay distinguishable
+    assert [row["post_status"] for row in _lines(_isolated_inbox)] == \
+        ["posted", inbox.POST_PENDING_MIRROR, inbox.POST_PENDING_MIRROR]
+
+    inbox.finish_send(first, {"success": True, "message_id": "m1"})
+    inbox.finish_send(second, {"success": True, "message_id": "m2"})
+    rows = _lines(_isolated_inbox)
+    assert [row["post_status"] for row in rows] == ["posted", "duplicate-mirror", "duplicate-mirror"]
+    assert sorted(row["discord_post_ref"] for row in rows[1:]) == ["discord:1:m1", "discord:1:m2"]
+
+
+def test_every_legacy_send_has_exactly_one_row(_isolated_inbox):
+    """A post can never happen without its own inbox row (the mirror bypass)."""
+    message = ("[health] disk_space DEGRADED\n\ninvariant: disk_space\nsubject: hermes-core-01\n"
+               "fingerprint: d41d8cd98f00b204\n")
+    posts = 0
+    for index in range(3):
+        plan = inbox.plan_for_send({"action": "send", "target": "discord"}, "discord", "1", None, message)
+        assert plan["decision_action"] == "mirror"  # delivery never withheld
+        posts += 1
+        inbox.finish_send(plan, {"success": True, "message_id": f"m{index}"})
+    assert len(_lines(_isolated_inbox)) == posts
+
+
+def test_failed_post_does_not_suppress_the_retry(_isolated_inbox):
+    """A claim that never became a post must not silence the alert for 24h."""
+    plan = _plan()
+    inbox.finish_send(plan, {"success": False, "error": "discord 503"})
+    failed = _lines(_isolated_inbox)[-1]
+    assert failed["post_status"] == "failed" and failed["not_posted"] is True
+
+    retry = _plan()  # same stable id, nothing was delivered
+    assert retry["decision_action"] == "send"
+    inbox.finish_send(retry, {"success": True, "message_id": "m-retry"})
+    rows = _lines(_isolated_inbox)
+    assert [row["post_status"] for row in rows] == ["failed", "posted"]
+    assert rows[-1]["discord_post_ref"] == "discord:1560498522803937310:m-retry"
+
+    # and once it HAS posted, the repeat is suppressed
+    assert _plan()["decision_action"] == "skip"
+
+
+def test_abandoned_claim_is_healed_and_re_emits(_isolated_inbox):
+    """A sender that died between claim and post cannot silence the alert."""
+    plan = _plan()
+    assert plan["decision_action"] == "send"  # claim written, transport never returns
+    stale = _lines(_isolated_inbox)[-1]
+    assert stale["post_status"] == inbox.POST_PENDING
+
+    later = datetime.now(UTC) + timedelta(seconds=inbox.CLAIM_TTL_SECONDS + 5)
+    retry = inbox.plan_for_send({"alert": {"level": 2, "entity": "orion_formation_services",
+                                           "code": "disk_space_low",
+                                           "summary": "Disk usage crossed 90 percent"}},
+                                "discord", "1560498522803937310", None,
+                                "[ORION] | Level 2 | Disk usage crossed 90 percent")
+    assert retry["decision_action"] == "skip"  # still inside the claim TTL
+
+    # past the TTL the claim is dead: heal it in a throwaway module clock
+    records = inbox._load(_isolated_inbox)
+    healed = inbox._heal_stale_claims(records, later)
+    assert healed == {inbox._row_key(stale)}
+    assert records[0]["post_status"] == "failed" and records[0]["not_posted"] is True
+    assert inbox._find_duplicate(records, inbox.build_record(
+        entity="orion_formation_services", code="disk_space_low", severity=2,
+        summary="Disk usage crossed 90 percent"), later) is None
+
+
+
+def test_unwritable_store_withholds_an_opted_in_alert(tmp_path, monkeypatch):
+    read_only = tmp_path / "ro"
+    read_only.mkdir()
+    read_only.chmod(0o555)
+    monkeypatch.setenv(inbox.PATH_ENV, str(read_only / "inbox.jsonl"))
+    monkeypatch.delenv(inbox.DISABLE_ENV, raising=False)
+
+    plan = _plan()
+    assert plan["decision_action"] == "skip"
+    assert plan["skip_reason"] == inbox.POST_CLAIM_FAILED
+    result = inbox.skip_result(plan)
+    assert result["success"] is False
+    assert "withheld" in result["error"]
+    read_only.chmod(0o755)
 
 
 # ---------------------------------------------------------------------------

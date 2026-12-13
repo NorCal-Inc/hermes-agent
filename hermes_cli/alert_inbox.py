@@ -18,13 +18,61 @@ Design rules (doctrine/discord_policy.md v2.2, doctrine/escalation.md):
   entity + code + severity + UTC day window. A level change is a new id, so it
   re-emits immediately; the next day is a new window, so a still-open issue is
   re-announced at most once per 24h.
-* Severity 0/1 are recorded as digest items and are never posted.
+* Severity 0/1 are recorded as digest items and are never posted. That rule is
+  enforced for opted-in alerts (``args['alert']``); a legacy alert that merely
+  *looks* like a level-1 alert is recorded and still posted, because the inbox
+  must never change an existing caller's delivery.
+* ONE decision per send, taken and written under the store lock: the duplicate
+  check and the row that records its outcome happen in the same critical
+  section (``decide_alert``). Overlapping sends for the same stable id cannot
+  both be told to post, because the first one's row is committed — as a
+  ``pending`` CLAIM — before the transport is allowed to run. ``finish_send``
+  then closes that same claim with the real outcome. A pre-check that is not
+  committed is not a decision; it is only a hint (``plan_alert``).
+* One ROW per send, always, with its reason. A recognised legacy duplicate is
+  still posted (existing callers' delivery never changes), and its row says
+  ``duplicate-mirror`` and carries the reference of the post it made, so the
+  inbox line is never suppressed while the transport posts.
+* A claim that never became a post (transport failure, or a sender that died
+  and was healed after ``CLAIM_TTL_SECONDS``) does not suppress the next send:
+  the 24h window is about a post that went out, not about an attempt that did
+  not (``_never_posted``).
 * Records carry pointers (fingerprint, message ref, file path), never raw log
-  bodies; credential-shaped values are redacted before the line is written.
+  bodies. ``evidence_pointer`` must be one address token — optionally with one
+  short ``(...)`` annotation — and is replaced with a benign pointer when it
+  looks like raw output or a payload. Customer identifiers are redacted (email,
+  phone, account number, ``Mr``/marked names, including marker-led lowercase
+  names); a summary that still looks like it names a customer is refused and
+  replaced with a neutral sentence. See ``SANITISATION`` below for which is which.
 * Bounded: rotation drops acked/resolved history only. Open records survive.
 
 Nothing here raises into a caller: the last thing an alert path may do is break
-the alert. ``plan_for_send`` / ``finish_send`` swallow their own failures.
+the alert. ``plan_for_send`` / ``finish_send`` swallow their own failures. One
+exception is deliberate: an *opted-in* alert whose claim cannot be committed is
+withheld (``inbox-claim-failed``), because posting without a committed claim is
+exactly the double-post defect this module exists to prevent. Settable via
+``HERMES_ALERT_INBOX_DISABLED=1`` when the store itself is broken.
+
+SANITISATION — decision table (which rule does what):
+
+===================  =============================================  =============
+input                rule                                            outcome
+===================  =============================================  =============
+evidence_pointer     must be ONE address token after the scheme     REPLACED with
+                     (``fingerprint:abc``, ``discord:42:m1``, a      ``message:<source>``
+                     path or a URL), or one short ``(...)``
+                     annotation; anything else is treated as content
+summary              emails, phone numbers, account numbers,         REDACTED in place
+                     ``Mr/Mrs/Ms/Dr/Prof <Name>``,
+                     ``customer/client/tenant <Name>`` (Titlecase or
+                     lowercase, unless the words are ops nouns)
+summary              a surviving Titlecase name pair that is not     REFUSED: the whole
+                     the alert's own entity/lane/code vocabulary     sentence becomes
+                                                                     ``level N alert for <entity>``
+entity/lane/code     routing identifiers, kept as written, but an    REDACTED in place
+                     honorific/marker-led person name inside them
+                     is redacted
+===================  =============================================  =============
 """
 
 from __future__ import annotations
@@ -32,11 +80,14 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------
 # Constants
@@ -54,6 +105,12 @@ MAX_BYTES = 8 * 1024 * 1024
 # After rotation, closed history is trimmed to this fraction of MAX_RECORDS.
 ROTATE_KEEP_FRACTION = 0.75
 
+# A claimed row older than this is a sender that died between the claim and the
+# post, not a live send: the next send for that id may claim it again. Kept well
+# above any transport timeout so a slow post is never re-posted underneath
+# itself, and short enough that a crashed sender cannot silence an alert for 24h.
+CLAIM_TTL_SECONDS = 5 * 60
+
 STATUS_OPEN = "open"
 STATUS_ACK = "ack"
 STATUS_RESOLVED = "resolved"
@@ -65,6 +122,18 @@ POST_DIGEST = "policy-digest"
 POST_DRY_RUN = "dry-run"
 POST_RECORD_ONLY = "record-only"
 POST_DUPLICATE = "duplicate-suppressed"
+# A legacy (auto-detected) duplicate is still posted — the inbox never changes
+# an existing caller's delivery — so its row says so instead of pretending the
+# repeat did not happen.
+POST_DUPLICATE_MIRROR = "duplicate-mirror"
+# Written BEFORE the transport runs. It is the dedupe claim, not the outcome.
+POST_PENDING = "pending"
+# Same, for a legacy duplicate that is being mirrored: in flight it must be
+# distinguishable from the finished ``duplicate-mirror`` row, or closing the
+# claim could re-close a row that is already closed.
+POST_PENDING_MIRROR = "pending-mirror"
+# The claim itself could not be committed, so an opted-in alert was withheld.
+POST_CLAIM_FAILED = "inbox-claim-failed"
 
 # Tags that make a message an alert without any caller change. ``health`` is
 # the existing system-health-controller subject convention; the plain tags
@@ -92,6 +161,11 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=\-]{12,}"), r"\1 <redacted-token>"),
     (re.compile(r"(?i)\b(api[_-]?key|token|secret|password|passwd|authorization)\b\s*[:=]\s*\S+"),
      r"\1=<redacted>"),
+    # Customer identifiers: phone numbers before the generic digit-run rule.
+    (re.compile(r"(?<![\d+])\+1[\s.\-]?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}(?![\d])"),
+     "<redacted-phone>"),
+    (re.compile(r"(?<![\d])(?:\(\d{3}\)\s?|\d{3}[\s.\-])\d{3}[\s.\-]\d{4}(?![\d])"),
+     "<redacted-phone>"),
     # account-number-shaped digit runs (12-17 digits, not part of a longer run)
     (re.compile(r"(?<![\d-])\d{12,17}(?![\d-])"), "<redacted-number>"),
     # Long opaque hex/base64 blobs.
@@ -100,6 +174,85 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _EMAIL = re.compile(r"\b([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b")
+
+# Names: honorifics and customer-marker-led names are unambiguous, so they are
+# redacted in place and the sentence keeps its meaning.
+_HONORIFIC_NAME = re.compile(
+    r"\b(?P<title>Mr|Mrs|Ms|Miss|Dr|Prof)\.?(?P<gap>\s+)(?P<name>[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){0,2})"
+)
+_MARKED_NAME = re.compile(
+    r"(?i:\b(?:customer|client|contact|tenant|patient|subscriber|borrower|member"
+    r"|account\s+holder|policy\s+holder)\b)"
+    r"(?P<gap>\s*(?:name\s*)?[:=\-]?\s*)"
+    r"(?P<name>[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20}){1,2})"
+)
+# The same markers introduce lowercase names ("customer jane doe cannot log
+# in"), which the Titlecase rule cannot see. Only obvious ops nouns are spared,
+# so ``customer portal login failed`` keeps its meaning while a name is redacted.
+_MARKED_NAME_LC = re.compile(
+    r"(?i:\b(?:customer|client|contact|tenant|patient|subscriber|borrower|member)\b)"
+    r"(?P<gap>\s+(?:name\s*)?[:=\-]?\s*)"
+    r"(?P<name>[a-z]{2,20}(?:\s+[a-z]{2,20}){1,2})"
+)
+# Ordinary nouns that follow a marker without naming anybody. Redaction is
+# preferred when in doubt; these only stop it from eating operational text.
+_NON_NAME_NOUNS = frozenset("""
+account accounts address alert alerts api application app billing card cards
+case cases dashboard data debit document documents email emails endpoint field
+fields file files form forms invoice invoices login logout name names
+notification notifications number numbers order orders page pages payment
+payments phone portal profile queue record records refund report reports
+request requests reset signin signup site status support ticket tickets
+user users website
+""".split())
+
+# Two adjacent Titlecase words are the shape of a person name. Operations
+# vocabulary is exempted so ordinary alert summaries are never touched; the
+# alert's own entity/lane/code words are exempted by the caller.
+_NAME_PAIR = re.compile(r"\b[A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}\b")
+_NON_NAME_TOKENS = frozenset("""
+a an and api app application backup backups window windows missed miss at risk
+alert alerts ash board bucket build builds cache cert certs certificate channel
+cloud cluster code cpu cron cronjob database db deploy deployed deployment desk
+detected digests digest disk disks dns domain drift email emails endpoint
+error errors escalation expired expiring failed failing failure filesystem
+firewall full gateway gpu health heartbeat hermes host hosts inbox incident
+integration job jobs journal key keys lane latency level levels load local log
+logs memory message messages metric metrics monitor monitoring node nodes
+nightly open ops outbox packet parse pending pipeline policy pool port process
+postgres pressure probe queue raid rate rebuild recovery replica request reset
+response restart rotated rotation run runner runbook s3 script secret secrets
+service services session sessions slack space ssl state storage stream sync
+system task tasks telegram thread token tokens trace traffic tls update usage
+user users vault volume warning webhook whatsapp worker workspace write
+""".split())
+
+# --------------------------------------------------------------------------
+# Pointer validation
+# --------------------------------------------------------------------------
+
+# A pointer is an address, never content. Anything that is not one of these
+# shapes is replaced with a benign pointer: the inbox must not become the place
+# a raw log body or payload is persisted.
+_POINTER_SCHEMES = frozenset("""
+alert api artifact backup card commit cron dashboard discord doc document email
+evidence file fingerprint grafana gs host http https id incident issue job
+journal kanban key lane log logs mail message metric monitor node path pr
+prometheus ref run runbook s3 sentry sheet slack snapshot span systemd task
+telegram thread trace unit url wiki
+""".split())
+_SCHEME_POINTER = re.compile(r"^(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]{1,15}):(?P<rest>\S(?:.*\S)?)$")
+_PATH_POINTER = re.compile(r"^(?:~|\.{1,2})?/[\w.@%+\-]+(?:/[\w.@%+\-]*)*(?::\d+(?:-\d+)?)?$")
+_REL_PATH_POINTER = re.compile(r"^[\w.@%+\-]+/[\w.@%+\-/]*(?::\d+(?:-\d+)?)?$")
+_URL_POINTER = re.compile(r"(?i)^https?://\S+$")
+# A scheme's value must be a single address token: ``fingerprint:9f2c``,
+# ``discord:42:m1``, ``s3://bucket/key``, ``/var/log/x.log:12``. One short
+# parenthesised annotation is allowed because the health controller writes
+# ``fingerprint:<hex> (health-controller state)``. Anything else after the
+# scheme — ``log:ERROR disk full``, ``https://x/boom ERROR at line 9`` — is
+# content wearing a scheme, so it is not a pointer.
+_POINTER_ANNOTATION = re.compile(r"^(?P<value>\S+)\s+\((?P<note>[^()\r\n]{1,80})\)$")
+_POINTER_VALUE = re.compile(r"^[\w.@%+/:~?#*\-]+$")
 
 
 def redact(value: str) -> str:
@@ -111,6 +264,57 @@ def redact(value: str) -> str:
         text = pattern.sub(replacement, text)
     text = _EMAIL.sub(r"\1***@\2", text)
     return text
+
+
+def _redact_names(text: str) -> str:
+    """Redact honorific- and marker-led person names in place."""
+    text = _HONORIFIC_NAME.sub(lambda m: f"{m.group('title')}.{m.group('gap')}<redacted-name>", text)
+    text = _MARKED_NAME.sub(lambda m: "<redacted-name>", text)
+    return _MARKED_NAME_LC.sub(_redact_marked_lower, text)
+
+
+def _redact_marked_lower(match: re.Match[str]) -> str:
+    """Redact a marker-led lowercase name unless every word is an ops noun."""
+    name = match.group("name")
+    words = [word.lower() for word in name.split()]
+    if all(word in _NON_NAME_NOUNS or word in _NON_NAME_TOKENS for word in words):
+        return match.group(0)
+    head = match.group(0)[: len(match.group(0)) - len(name)]
+    return f"{head}<redacted-name>"
+
+
+def _structural_id(value: Any, fallback: str) -> str:
+    """Routing identifier (entity/lane/code): redacted, never a person name.
+
+    Entity and lane are the vocabulary the whole record is deduped and routed
+    on, so they are kept as written — except that an honorific- or marker-led
+    person name inside them is redacted like anywhere else.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return fallback
+    text = re.sub(r"\s+", " ", _redact_names(redact(text))).strip()
+    return text or fallback
+
+
+def _vocabulary(*values: Any) -> set[str]:
+    words: set[str] = set()
+    for value in values:
+        for word in re.split(r"[^A-Za-z0-9]+", str(value or "")):
+            if word:
+                words.add(word.lower())
+    return words
+
+
+def _residual_name(text: str, vocabulary: Iterable[str]) -> Optional[str]:
+    """A surviving Titlecase name pair that is not alert vocabulary, else None."""
+    allowed = set(vocabulary) | set(_NON_NAME_TOKENS)
+    for match in _NAME_PAIR.finditer(text):
+        first, second = match.group(0).split()[:2]
+        if first.lower() in allowed or second.lower() in allowed:
+            continue
+        return match.group(0)
+    return None
 
 
 def _one_sentence(value: str) -> str:
@@ -127,14 +331,60 @@ def _one_sentence(value: str) -> str:
     return text
 
 
+def _safe_sentence(value: str, *, neutral: str, vocabulary: Iterable[str] = ()) -> str:
+    """Redact identifiers in free text; refuse (substitute ``neutral``) a name."""
+    text = _one_sentence(value)
+    if not text:
+        return neutral
+    text = _redact_names(text)
+    if _residual_name(text, vocabulary):
+        return neutral
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or neutral
+
+
+def _is_pointer(text: str) -> bool:
+    """True only for address-shaped values (never for prose, logs or payloads)."""
+    if not text or "\n" in text or "\r" in text:
+        return False
+    if _URL_POINTER.match(text):
+        return True
+    if any(ch in text for ch in "{}[]<>\t") or "=" in text or '"' in text:
+        return False
+    if _PATH_POINTER.match(text) or _REL_PATH_POINTER.match(text):
+        return True
+    scheme = _SCHEME_POINTER.match(text)
+    if not scheme:
+        return False
+    name = scheme.group("scheme").lower()
+    if name not in _POINTER_SCHEMES:
+        return False
+    rest = scheme.group("rest").strip()
+    annotated = _POINTER_ANNOTATION.match(rest)
+    if annotated:
+        value = annotated.group("value")
+    elif " " in rest:
+        return False  # ``log:ERROR disk full`` is content wearing a scheme
+    else:
+        value = rest
+    return bool(_POINTER_VALUE.match(value.strip("()")))
+
+
 def _pointer(value: str, fallback: str) -> str:
-    """A pointer, never content: first line, bounded, redacted."""
-    text = _one_sentence(value) if value else ""
+    """A pointer, never content: validated, bounded, redacted."""
+    text = _pointer_text(value)
     if not text:
         return fallback
+    return text
+
+
+def _pointer_text(value: str) -> str:
+    text = _one_sentence(value) if value else ""
+    if not text:
+        return ""
     if len(text) > _POINTER_MAX:
         text = text[: _POINTER_MAX - 1].rstrip() + "…"
-    return text
+    return text if _is_pointer(text) else ""
 
 
 def _slug(value: str, limit: int = 48) -> str:
@@ -260,6 +510,14 @@ def _atomic_write(path: Path, records: Iterable[dict]) -> None:
     os.replace(tmp, path)
 
 
+def _append_record(path: Path, record: dict) -> None:
+    """Append one line. Caller holds the lock; the write is fsynced before return."""
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def _archive_dropped(path: Path, dropped: list[dict]) -> None:
     """Closed history ages out into one bounded archive generation."""
     if not dropped:
@@ -301,15 +559,60 @@ def _rotate_if_needed(path: Path) -> Optional[dict]:
     return {"before": len(records), "after": len(survivor_records), "dropped": len(dropped)}
 
 
-def _find_duplicate(records: list[dict], record: dict, now: datetime) -> Optional[dict]:
+def _row_key(row: dict) -> tuple[str, str]:
+    return (str(row.get("id") or ""), str(row.get("created_at") or ""))
+
+
+def _is_stale_claim(row: dict, now: datetime) -> bool:
+    """A ``pending`` row whose sender never came back: not evidence of a post."""
+    if str(row.get("post_status") or "") not in (POST_PENDING, POST_PENDING_MIRROR):
+        return False
+    created = _parse_ts(row.get("created_at"))
+    if created is None:
+        return True
+    try:
+        return (now - created).total_seconds() > CLAIM_TTL_SECONDS
+    except TypeError:
+        return True
+
+
+def _heal_stale_claims(records: list[dict], now: datetime) -> set[tuple[str, str]]:
+    """Close abandoned claims in memory; return their keys so they stop suppressing."""
+    healed: set[tuple[str, str]] = set()
+    for row in records:
+        if _is_stale_claim(row, now):
+            row["post_status"] = POST_FAILED
+            row["not_posted"] = True
+            healed.add(_row_key(row))
+    return healed
+
+
+def _never_posted(row: dict) -> bool:
+    """A row that proves nothing was delivered must not suppress the next send.
+
+    The claim is written before the transport runs, so a crash or a transport
+    failure leaves a ``failed`` row behind. Treating that as "already alerted"
+    would silence the alert for 24h on the strength of a post that never
+    happened; ``discord_policy.md``'s 24h window is about a post that went out.
+    """
+    return str(row.get("post_status") or "") == POST_FAILED and bool(row.get("not_posted"))
+
+
+def _find_duplicate(records: list[dict], record: dict, now: datetime,
+                    ignore: Optional[set[tuple[str, str]]] = None) -> Optional[dict]:
     """24h duplicate rule: same id, or same entity+code+severity inside the window.
 
     Only unresolved history counts. ``discord_policy.md`` says do not re-post
     "until 24 hours have passed or the status changes", so a resolved issue that
-    recurs is a new alert, not a duplicate.
+    recurs is a new alert, not a duplicate. A failed/abandoned claim is not a
+    post, so it never suppresses (``_never_posted``).
     """
+    skip = ignore or set()
     cutoff = now - timedelta(seconds=DEDUPE_WINDOW_SECONDS)
-    live = [r for r in records if str(r.get("status") or STATUS_OPEN) != STATUS_RESOLVED]
+    live = [r for r in records
+            if str(r.get("status") or STATUS_OPEN) != STATUS_RESOLVED
+            and _row_key(r) not in skip
+            and not _never_posted(r)]
     for existing in reversed(live):
         if existing.get("id") == record.get("id"):
             return existing
@@ -345,9 +648,11 @@ def build_record(
     when: Optional[datetime] = None,
 ) -> dict:
     moment = when or _now()
-    entity_clean = _slug(entity) if not str(entity).strip() else redact(str(entity).strip())
-    code_clean = _slug(code) if not str(code).strip() else redact(str(code).strip())
-    lane = redact(str(company_lane).strip()) if company_lane else entity_clean
+    entity_clean = _structural_id(entity, _slug(entity))
+    code_clean = _structural_id(code, _slug(code))
+    lane = _structural_id(company_lane, entity_clean) if company_lane else entity_clean
+    vocabulary = _vocabulary(entity_clean, code_clean, lane)
+    neutral_summary = f"level {int(severity)} alert for {entity_clean or 'hermes'}"
     return {
         "id": stable_id(entity_clean, code_clean, int(severity), moment),
         "created_at": _iso(moment),
@@ -355,13 +660,16 @@ def build_record(
         "entity": entity_clean,
         "company_lane": lane,
         "source": redact(str(source or "hermes-send")),
-        "summary": _one_sentence(summary),
-        "evidence_pointer": _pointer(evidence_pointer or "", f"message:{source or 'hermes-send'}"),
-        "recommended_action": _one_sentence(recommended_action or "Erika: review and route to the owning lead"),
+        "summary": _safe_sentence(summary, neutral=neutral_summary, vocabulary=vocabulary),
+        "evidence_pointer": _pointer(
+            evidence_pointer or "", f"message:{_slug(str(source or 'hermes-send'), 24)}"),
+        "recommended_action": _safe_sentence(
+            recommended_action or "", neutral="Erika: review and route to the owning lead",
+            vocabulary=vocabulary),
         "status": status if status in _STATUSES else STATUS_OPEN,
         "ack_at": None,
         "resolved_at": None,
-        "discord_post_ref": redact(str(discord_post_ref)) if discord_post_ref else None,
+        "discord_post_ref": _structural_id(discord_post_ref, "") if discord_post_ref else None,
         "not_posted": bool(not_posted),
         "post_status": post_status,
         "code": code_clean,
@@ -369,23 +677,162 @@ def build_record(
     }
 
 
+# --------------------------------------------------------------------------
+# The one decision point
+# --------------------------------------------------------------------------
+
+
+def decide_alert(
+    record: dict,
+    *,
+    path: Path,
+    now: datetime,
+    explicit: bool,
+    dry_run: bool = False,
+    record_only: bool = False,
+) -> dict:
+    """Decide AND record one send, atomically, under the store lock.
+
+    Decision order (identical for every caller, in this order, one outcome per
+    send, each carrying its reason):
+
+    1. ``disabled``  — the kill switch is on; no read, no write, send proceeds.
+    2. ``duplicate`` — a live record for the stable id (or the same
+       entity+code+severity inside 24h) already exists.
+       * opted-in alert   -> ``skip``, reason ``duplicate-suppressed``;
+       * legacy alert     -> ``mirror``, reason ``duplicate-mirror``: the post
+         still happens (existing caller behaviour) and the repeat is recorded.
+    3. ``dry-run``   — record, ``skip``, ``not_posted``.
+    4. ``policy-digest`` — opted-in level 0/1: record, ``skip``, ``not_posted``.
+    5. otherwise      — CLAIM: the record is appended with ``post_status``
+       ``pending`` *before* the caller is told to post, so an overlapping send
+       for the same id re-reads a committed row and is suppressed.
+
+    ``reason`` is the recorded why. For ``duplicate`` (opted-in) nothing new is
+    written — the existing row is the record — and the reason travels in the
+    returned plan / ``skip_result`` JSON, which is what ``hermes send`` prints
+    and cron logs.
+    """
+    severity = int(record["severity"])
+    plan: dict = {
+        "decision": "record",
+        "decision_action": "send" if explicit else "mirror",
+        "reason": None,
+        "skip_reason": None,
+        "id": record["id"],
+        "record": record,
+        "path": str(path),
+        "existing": None,
+        "committed": False,
+        "claimed": False,
+        "final": False,
+        "claim": None,
+        "explicit": bool(explicit),
+        "dry_run": bool(dry_run),
+        "severity": severity,
+        "case": None,
+    }
+    if disabled():
+        plan.update(decision="disabled", reason="disabled", case="disabled")
+        return plan
+    try:
+        with _Lock(path):
+            records = _load(path)
+            healed = _heal_stale_claims(records, now)
+            if healed:
+                _atomic_write(path, records)
+            existing = _find_duplicate(records, record, now, ignore=healed)
+            rotation = _rotate_if_needed(path)
+            if rotation:
+                records = _load(path)
+            if existing is not None:
+                plan["existing"] = existing
+                if explicit or record_only:
+                    plan.update(decision="duplicate", decision_action="skip",
+                                reason=POST_DUPLICATE, skip_reason=POST_DUPLICATE,
+                                case="duplicate",
+                                id=existing.get("id") or record["id"])
+                    logger.info("alert decision skip id=%s reason=%s", plan["id"], POST_DUPLICATE)
+                    return plan
+                row = dict(record)
+                row["post_status"] = POST_PENDING_MIRROR
+                row["not_posted"] = False
+                _append_record(path, row)
+                plan.update(decision="record", decision_action="mirror",
+                            reason=POST_DUPLICATE_MIRROR, skip_reason=POST_DUPLICATE_MIRROR,
+                            case="duplicate-mirror", record=row, committed=True, final=True,
+                            claim={"id": row["id"], "created_at": row["created_at"],
+                                   "record": row, "expected": POST_PENDING_MIRROR})
+                logger.info("alert decision mirror id=%s reason=%s", plan["id"], POST_DUPLICATE_MIRROR)
+                return plan
+            if record_only:
+                _append_record(path, record)
+                plan.update(case="record-only", committed=True, final=True,
+                            reason=str(record.get("post_status") or POST_RECORD_ONLY))
+                return plan
+            if dry_run:
+                row = dict(record)
+                row["post_status"] = POST_DRY_RUN
+                row["not_posted"] = True
+                _append_record(path, row)
+                plan.update(decision_action="skip", reason=POST_DRY_RUN, skip_reason=POST_DRY_RUN,
+                            case="dry-run", record=row, committed=True, final=True)
+                logger.info("alert decision skip id=%s reason=%s", plan["id"], POST_DRY_RUN)
+                return plan
+            if explicit and severity <= 1:
+                row = dict(record)
+                row["post_status"] = POST_DIGEST
+                row["not_posted"] = True
+                _append_record(path, row)
+                plan.update(decision_action="skip", reason=POST_DIGEST, skip_reason=POST_DIGEST,
+                            case="policy-digest", record=row, committed=True, final=True)
+                logger.info("alert decision skip id=%s reason=%s", plan["id"], POST_DIGEST)
+                return plan
+            row = dict(record)
+            row["post_status"] = POST_PENDING
+            row["not_posted"] = False
+            _append_record(path, row)
+            plan.update(case="claim", record=row, committed=True, claimed=True,
+                        claim={"id": row["id"], "created_at": row["created_at"], "record": row})
+            logger.info("alert decision %s id=%s reason=%s", plan["decision_action"], plan["id"], "claimed")
+            return plan
+    except OSError as exc:
+        plan["error"] = f"{exc.__class__.__name__}: {exc}"
+        logger.warning("alert inbox unavailable at %s: %s", path, exc)
+        if explicit:
+            # Posting without a committed claim is the double-post defect: withhold.
+            plan.update(decision="record", decision_action="skip", reason=POST_CLAIM_FAILED,
+                        skip_reason=POST_CLAIM_FAILED, case="claim-failed", committed=False)
+        else:
+            # A legacy caller's delivery is never changed by the inbox: post, record best-effort.
+            plan.update(decision_action="mirror", reason="inbox-unwritable",
+                        skip_reason="inbox-unwritable", case="store-unavailable", committed=False)
+        return plan
+
+
 def record_alert(**kwargs) -> dict:
-    """Plan + commit one alert in a single call (no Discord involvement).
+    """Plan + commit one alert atomically (no Discord involvement).
 
     Returns ``{"recorded": bool, "suppressed": bool, "id": str, "record": dict|None,
     "existing": dict|None}``.
     """
-    plan = plan_alert(**kwargs)
-    if plan.get("suppressed"):
+    now = kwargs.pop("when", None) or _now()
+    record = build_record(when=now, **kwargs)
+    plan = decide_alert(record, path=inbox_path(), now=now, explicit=False, record_only=True)
+    if plan.get("decision") == "duplicate":
         return {"recorded": False, "suppressed": True, "id": plan["id"], "record": None,
                 "existing": plan.get("existing")}
-    committed = commit_plan(plan)
-    return {"recorded": bool(committed), "suppressed": False, "id": plan["id"],
-            "record": plan["record"], "existing": None}
+    return {"recorded": bool(plan.get("committed")), "suppressed": False, "id": plan["id"],
+            "record": plan.get("record"), "existing": None}
 
 
 def plan_alert(**kwargs) -> dict:
-    """Decide (without writing) whether this alert is a duplicate."""
+    """Advisory pre-check: would this alert be recorded? (Reads, writes nothing.)
+
+    Not a decision — a pre-check alone cannot dedupe overlapping sends. The
+    authoritative, atomic decision is ``decide_alert`` (used by ``record_alert``,
+    ``plan_for_send`` and therefore ``hermes send``).
+    """
     now = kwargs.pop("when", None) or _now()
     record = build_record(when=now, **kwargs)
     path = inbox_path()
@@ -403,7 +850,12 @@ def plan_alert(**kwargs) -> dict:
 
 def commit_plan(plan: dict, *, post_status: Optional[str] = None,
                 discord_post_ref: Optional[str] = None, not_posted: Optional[bool] = None) -> bool:
-    """Append a planned record. Returns True when a line was written."""
+    """Append a planned record. Returns True when a line was written.
+
+    Fallback path only: a plan from ``decide_alert`` already wrote its row (as a
+    claim or as a final row) and is closed by ``finish_send``. This exists for
+    callers that hold a bare (advisory) plan, e.g. an older CLI record path.
+    """
     if plan.get("decision") in {"disabled", "duplicate"}:
         return False
     record = dict(plan["record"])
@@ -417,10 +869,7 @@ def commit_plan(plan: dict, *, post_status: Optional[str] = None,
     try:
         with _Lock(path):
             rotation = _rotate_if_needed(path)
-            with open(path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-                fh.flush()
-                os.fsync(fh.fileno())
+            _append_record(path, record)
         if rotation:
             record["_rotation"] = rotation
         plan["record"] = record
@@ -625,12 +1074,14 @@ def _post_ref(platform_name: str, chat_id: Any, result: Any) -> Optional[str]:
 
 def plan_for_send(args: dict, platform_name: str, chat_id: Any, thread_id: Any,
                   message: str) -> Optional[dict]:
-    """Plan the inbox record for one outbound send.
+    """Decide (and record) the inbox outcome for one outbound send.
 
     Returns ``None`` for non-alert messages (the common case). For opted-in
-    alerts (``args['alert']``) it returns ``decision='skip'`` when policy says
-    do not post (level 0/1, dry-run, or a 24h duplicate) so the caller can skip
-    the platform call. Auto-detected legacy alerts never change the send.
+    alerts (``args['alert']``) it returns ``decision_action='skip'`` when policy
+    says do not post (level 0/1, dry-run, a 24h duplicate, or a claim that could
+    not be committed) so the caller can skip the platform call. Auto-detected
+    legacy alerts never change the send: their action is ``mirror`` and their
+    decision row is already written when this returns.
     """
     if disabled():
         return None
@@ -640,7 +1091,8 @@ def plan_for_send(args: dict, platform_name: str, chat_id: Any, thread_id: Any,
         return None
     meta = dict(classification)
     dry_run = bool(meta.pop("dry_run", False))
-    plan = plan_alert(
+    now = _now()
+    record = build_record(
         entity=meta["entity"],
         code=meta["code"],
         severity=meta["severity"],
@@ -650,42 +1102,39 @@ def plan_for_send(args: dict, platform_name: str, chat_id: Any, thread_id: Any,
         evidence_pointer=meta.get("evidence_pointer") or _post_ref(platform_name, chat_id, None) or "",
         recommended_action=meta.get("recommended_action") or "",
         dry_run=dry_run,
-        post_status=POST_POSTED,
+        post_status=POST_PENDING,
+        when=now,
     )
-    plan["explicit"] = explicit is not None
-    plan["dry_run"] = dry_run
-    plan["severity"] = plan["record"]["severity"]
+    plan = decide_alert(record, path=inbox_path(), now=now,
+                        explicit=explicit is not None, dry_run=dry_run)
     plan["platform"] = platform_name
     plan["chat_id"] = chat_id
     plan["target"] = _post_ref(platform_name, chat_id, None)
-    if not explicit:
-        plan["decision_action"] = "mirror"
-        return plan
-
-    # Opt-in alert send: one decision point for the post and the record.
-    # Duplicate first: a repeat inside 24h is a repeat whatever the level, and
-    # saying so is more useful to the caller than "dry run".
-    if plan.get("suppressed"):
-        plan["decision_action"] = "skip"
-        plan["skip_reason"] = POST_DUPLICATE
-    elif dry_run:
-        plan["decision_action"] = "skip"
-        plan["skip_reason"] = POST_DRY_RUN
-    elif plan["severity"] <= 1:
-        plan["decision_action"] = "skip"
-        plan["skip_reason"] = POST_DIGEST
-    else:
-        plan["decision_action"] = "send"
+    plan["severity"] = int(plan["record"].get("severity", record["severity"]))
     return plan
 
 
 def skip_result(plan: dict) -> dict:
     """The JSON result for a send that policy withheld."""
-    reason = plan.get("skip_reason") or POST_DIGEST
-    committed = False
-    if plan.get("decision") == "record":
+    reason = plan.get("skip_reason") or plan.get("reason") or POST_DIGEST
+    committed = bool(plan.get("committed"))
+    if not committed and plan.get("decision") == "record" and not plan.get("claim") \
+            and plan.get("case") is None:
         committed = commit_plan(plan, post_status=reason, not_posted=True)
     existing = plan.get("existing") or {}
+    if reason == POST_CLAIM_FAILED:
+        return {
+            "success": False,
+            "skipped": True,
+            "reason": reason,
+            "alert_id": plan.get("id"),
+            "inbox": str(plan.get("path") or inbox_path()),
+            "recorded": False,
+            "duplicate_of": None,
+            "error": f"alert inbox could not commit the claim: {plan.get('error')}; alert withheld",
+            "note": ("The inbox claim is committed before the platform post (atomic dedupe). "
+                     "Set HERMES_ALERT_INBOX_DISABLED=1 to send without the inbox."),
+        }
     return {
         "success": True,
         "skipped": True,
@@ -702,32 +1151,96 @@ def skip_result(plan: dict) -> dict:
     }
 
 
+def _finalize_claim(path: Path, claim: dict, *, post_status: str,
+                    discord_post_ref: Optional[str], not_posted: bool,
+                    expected: str = POST_PENDING) -> bool:
+    """Close the claimed row this send wrote, in place. One row per decision."""
+    key = (str(claim.get("id") or ""), str(claim.get("created_at") or ""))
+    try:
+        with _Lock(path):
+            records = _load(path)
+            for row in records:
+                if _row_key(row) != key or str(row.get("post_status") or "") != expected:
+                    continue
+                row["post_status"] = post_status
+                row["not_posted"] = bool(not_posted)
+                if discord_post_ref:
+                    row["discord_post_ref"] = _structural_id(discord_post_ref, "") or None
+                _atomic_write(path, records)
+                _rotate_if_needed(path)
+                return True
+            # The claim row is gone (rotated away, or the store was replaced):
+            # record the outcome rather than losing the post from the inbox.
+            if any(_row_key(row) == key for row in records):
+                return False  # already finalised by another owner
+            row = dict(claim.get("record") or {})
+            if not row:
+                return False
+            row["post_status"] = post_status
+            row["not_posted"] = bool(not_posted)
+            row["discord_post_ref"] = _structural_id(discord_post_ref, "") or None
+            _append_record(path, row)
+            return True
+    except OSError as exc:
+        logger.debug("alert inbox claim finalise failed (post already made): %s", exc)
+        return False
+
+
 def finish_send(plan: Optional[dict], result: Any) -> None:
     """Record the outcome of a send that actually went to the platform."""
     if not plan:
         return
-    if plan.get("suppressed") or plan.get("decision") == "duplicate":
-        # The 24h policy already owns a record for this issue; do not add a second line.
+    if plan.get("decision") == "duplicate" or plan.get("decision_action") == "skip":
+        # The policy already holds a record for this decision; no second line.
         return
     delivered = isinstance(result, dict) and bool(result.get("success"))
     ref = _post_ref(str(plan.get("platform") or ""), plan.get("chat_id"), result) if delivered else None
-    commit_plan(plan, post_status=POST_POSTED if delivered else POST_FAILED,
-                discord_post_ref=ref, not_posted=not delivered)
+    claim = plan.get("claim")
+    if claim:
+        expected = str(claim.get("expected") or POST_PENDING)
+        if not delivered:
+            status = POST_FAILED
+        elif expected == POST_PENDING_MIRROR:
+            # A mirrored legacy duplicate keeps its reason ("duplicate-mirror")
+            # and gains the reference of the post it actually made.
+            status = POST_DUPLICATE_MIRROR
+        else:
+            status = POST_POSTED
+        _finalize_claim(Path(plan.get("path") or inbox_path()), claim,
+                        post_status=status, discord_post_ref=ref, not_posted=not delivered,
+                        expected=expected)
+        return
+    status = POST_POSTED if delivered else POST_FAILED
+    if plan.get("final"):
+        return
+    # No claim (the store was unavailable when the decision was taken): append the
+    # outcome so a delivered post is never invisible in the inbox.
+    commit_plan(plan, post_status=status, discord_post_ref=ref, not_posted=not delivered)
 
 
 __all__ = [
+    "CLAIM_TTL_SECONDS",
     "DEDUPE_WINDOW_SECONDS",
     "DEFAULT_RELATIVE_PATH",
     "DISABLE_ENV",
     "MAX_BYTES",
     "MAX_RECORDS",
     "PATH_ENV",
+    "POST_CLAIM_FAILED",
+    "POST_DIGEST",
+    "POST_DRY_RUN",
+    "POST_DUPLICATE",
+    "POST_DUPLICATE_MIRROR",
+    "POST_PENDING",
+    "POST_PENDING_MIRROR",
+    "POST_RECORD_ONLY",
     "STATUS_ACK",
     "STATUS_OPEN",
     "STATUS_RESOLVED",
     "build_record",
     "classify_message",
     "commit_plan",
+    "decide_alert",
     "disabled",
     "finish_send",
     "inbox_path",

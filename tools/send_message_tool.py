@@ -309,6 +309,9 @@ def _handle_send(args):
         _alert_inbox_finish(alert_plan, result)
         return json.dumps(result)
     except Exception as e:
+        # The alert inbox claim was committed before this send: close it, or a
+        # crash here leaves the alert looking "pending" forever.
+        _alert_inbox_finish(alert_plan, {"success": False, "error": str(e)})
         return json.dumps(_error(f"Send failed: {e}"))
 
 

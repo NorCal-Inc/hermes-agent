@@ -71,7 +71,10 @@ def cmd_alerts(args: argparse.Namespace) -> None:
         return
 
     if action == "record":
-        record_plan = inbox.plan_alert(
+        # One atomic decision: the duplicate check and the row it implies happen
+        # under the store lock, so a concurrent `hermes send` for the same id
+        # cannot also be told to post.
+        result = inbox.record_alert(
             entity=args.entity,
             code=args.code,
             severity=args.level,
@@ -86,21 +89,21 @@ def cmd_alerts(args: argparse.Namespace) -> None:
                           else inbox.POST_RECORD_ONLY)),
             not_posted=not (args.level >= 2 and not getattr(args, "dry_run", False)),
         )
-        if record_plan.get("suppressed"):
-            existing = record_plan.get("existing") or {}
+        if result.get("suppressed"):
+            existing = result.get("existing") or {}
             if getattr(args, "json", False):
                 print(json.dumps({"recorded": False, "suppressed": True,
-                                  "duplicate_of": existing.get("id") or record_plan["id"]},
+                                  "duplicate_of": existing.get("id") or result["id"]},
                                  indent=2, sort_keys=True))
             else:
-                print(f"duplicate within 24h suppressed (id {existing.get('id') or record_plan['id']})")
+                print(f"duplicate within 24h suppressed (id {existing.get('id') or result['id']})")
             return
-        inbox.commit_plan(record_plan)
+        record = result.get("record") or {}
         if getattr(args, "json", False):
-            print(json.dumps(record_plan["record"], indent=2, sort_keys=True))
+            print(json.dumps(record, indent=2, sort_keys=True))
         else:
-            print(_format_line(record_plan["record"]))
-            print(f"recorded in {record_plan.get('path')}")
+            print(_format_line(record))
+            print(f"recorded in {inbox.inbox_path()}")
         return
 
     # default: inbox read
