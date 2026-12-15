@@ -12181,6 +12181,15 @@ def _verifier_already_ran_for_this_change(
         (subject_id, since),
     ).fetchone() is not None:
         return False
+    # Christopher 2026-12-15 (Orion t_151c2130): a repair that recorded a real
+    # change IS the change. Without this the released verifier was never made
+    # and the subject sat in review/pending with nothing running.
+    if conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? "
+        "AND kind = 'verifier_released_after_repair' AND created_at > ? LIMIT 1",
+        (subject_id, since),
+    ).fetchone() is not None:
+        return False
     for ev in conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'commented' "
         "AND created_at >= ?",
