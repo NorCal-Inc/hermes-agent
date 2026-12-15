@@ -2452,6 +2452,59 @@ def _loadavg5() -> float:
         return float(fh.read().split()[1])
 
 
+#: PSI ``some avg60`` at/above which the host is genuinely short of memory
+#: rather than merely holding cold pages. Mirrors norcal-swap-guard's
+#: PSI_SOME_AVG60_MAX so the controller and the guard agree on "pressure".
+PSI_SOME_AVG60_MAX = 10.0
+#: Absolute low-memory floor (kB) beneath which pressure is real regardless of
+#: configuration. Mirrors norcal-swap-guard's LOW_MEM_KB (1 GiB).
+LOW_MEM_KB_FLOOR = 1024 * 1024
+#: The swap invariant's exact condition, i.e. the key a governance ruling names
+#: to adjudicate the finding (Erika, t_46314d83 D2).
+SWAP_CONDITION = "resource_thresholds|swap|swap_used_over"
+
+
+def _psi_some_avg60() -> Optional[float]:
+    """``some avg60`` from /proc/pressure/memory; None when PSI is unavailable."""
+    try:
+        with open("/proc/pressure/memory", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if parts and parts[0] == "some":
+                    for part in parts[1:]:
+                        key, _, value = part.partition("=")
+                        if key == "avg60":
+                            return float(value)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def swap_pressure(cfg: dict, total_kb: Optional[int], available_kb: Optional[int]) -> tuple[bool, dict]:
+    """Real memory pressure, the conjunct the swap invariant now requires (D1).
+
+    Swap use alone is not a fault: this host held 2.9 GB of cold anonymous pages
+    in swap with PSI ``some avg60`` 0-2, MemAvailable never under 6.3 GB and zero
+    OOM kills (measured 2026-12-13..14, t_00082e87). Pressure is either a real
+    shortage of MemAvailable -- beneath ``max(mem_available_mib_min,
+    mem_available_pct_min % of MemTotal)``, never beneath the guard's 1 GiB
+    floor -- or PSI ``some avg60 >= 10``.
+    """
+    detail: dict = {}
+    psi = _psi_some_avg60()
+    detail["psi_some_avg60"] = "unavailable" if psi is None else f"{psi:.2f}"
+    psi_pressure = psi is not None and psi >= PSI_SOME_AVG60_MAX
+    low_mem = False
+    if total_kb and available_kb is not None:
+        threshold_kb = max(int(float(cfg.get("mem_available_mib_min", 1536))) * 1024,
+                           int(total_kb * float(cfg.get("mem_available_pct_min", 10)) / 100),
+                           LOW_MEM_KB_FLOOR)
+        low_mem = available_kb < threshold_kb
+        detail["mem_available_mib"] = str(available_kb // 1024)
+        detail["pressure_threshold_mib"] = str(threshold_kb // 1024)
+    return (low_mem or psi_pressure), detail
+
+
 class ResourceThresholds(Invariant):
     """One place for the thresholds scattered across existing watchers.
 
@@ -2465,10 +2518,13 @@ class ResourceThresholds(Invariant):
     confirm_cycles = 2
     source = "os.statvfs(paths), /proc/meminfo, /proc/loadavg, os.cpu_count(), <HERMES_HOME>/kanban.db-wal size"
     failure = ("disk or inode use at/over its percentage, MemAvailable under its percentage or MiB floor, "
-               "swap use at/over its percentage, 5-minute load per CPU over its ratio, or the Kanban WAL "
+               "swap use at/over its percentage *with real memory pressure* (MemAvailable under its floor or "
+               "PSI some avg60 >= 10), 5-minute load per CPU over its ratio, or the Kanban WAL "
                "over its size; 2 cycles")
     evidence = ("disk_used_over:<path> | inodes_used_over:<path> | memory_available_low | swap_used_over | "
-                "load_per_cpu_over | kanban_wal_oversized; detail measured value and threshold")
+                "load_per_cpu_over | kanban_wal_oversized; detail measured value and threshold, plus "
+                "mem_available_mib/psi_some_avg60 for swap and adjudicated:recorded_ruling when a governance "
+                "ruling names resource_thresholds|swap|swap_used_over (observed, never re-carded)")
 
     def check(self, ctx: Context) -> list[Finding]:
         cfg = ctx.config.get("resource_thresholds") or {}

@@ -14,6 +14,21 @@ No LLM; silent when GREEN.
   kanban `t_a9ef4620`/`t_9891fa93`). Deployed by copying to `~/.hermes/scripts/`, pinned there by sha256 in
   `pinned_scripts` in `health-controller.json` — keep both in sync when the script changes: edit here, redeploy the
   copy, then update the pin to the new file's sha256.
+- `scripts/norcal-swap-guard.sh` — canonical source for the root-owned `/swapfile` guard
+  (`/usr/local/sbin/norcal-swap-guard`, systemd `norcal-swap-guard.timer`, every 5 min). Kanban `t_46314d83`:
+  it may only `swapoff`/`swapon` under **measured** memory pressure (PSI `some avg60` >= 10 or MemAvailable
+  < 1 GiB) and at most once per hour; no pressure means log + defer, and pressure without enough reserve means
+  a governed escalation instead of a swapoff. Deploy: `sudo install -o root -g root -m 0755
+  norcal/health/scripts/norcal-swap-guard.sh /usr/local/sbin/norcal-swap-guard` (keep a dated
+  `/usr/local/sbin/norcal-swap-guard.bak-*` first). It is outside `~/.hermes/scripts/`, so it is not in
+  `pinned_scripts`; the repo copy plus this sha256 comparison is the drift check:
+  `sha256sum norcal/health/scripts/norcal-swap-guard.sh /usr/local/sbin/norcal-swap-guard`.
+- `scripts/norcal-swap-guard-selftest.sh` — proves the guard's decision logic without touching the host:
+  ample-memory defer, PSI-pressure recycle, one-recycle-per-hour hysteresis, an end-to-end escalation with a
+  stub emitter, and a replay of real `journalctl -t norcal-swap-guard` readings (all 32 historical recycles
+  become defers). `scripts/norcal-swap-guard-selftest.sh scripts/norcal-swap-guard.sh <journal-dump>`.
+- `SWAP_CAPACITY_REVIEW.md` — the D4 evidence pack for Atlas (Codex): 4 GiB swapfile vs zram vs lifecycle-helper
+  dedupe. No capacity change is applied without that review.
 
 ## v1 scope (Christopher, 2026-09-14)
 

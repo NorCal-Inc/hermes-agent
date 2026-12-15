@@ -1557,6 +1557,21 @@ class TestRunLeaseConsistency:
         findings = shc.RunLeaseConsistency().check(_ctx(kanban_home, clock=time.time))
         assert _signatures(findings) == [(tid, f"open_run_detached:{claimed.current_run_id}")]
 
+    def test_closing_a_detached_run_leaves_the_card_claimable(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="work", assignee="worker")
+            claimed = kb.claim_task(conn, tid)
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+        ctx = _ctx(kanban_home, clock=time.time)
+        finding = shc.RunLeaseConsistency().check(ctx)[0]
+        recovery = shc.LeaseReconciliationRecovery()
+        record = recovery.recover(ctx, finding, None)
+        assert recovery.postcondition(ctx, finding, record, None) is None
+        with kb.connect_closing() as conn:
+            again = kb.claim_task(conn, tid)
+        assert again is not None and again.current_run_id != claimed.current_run_id
+
     def test_live_execution_whose_heartbeat_went_stale(self, kanban_home):
         from hermes_cli import exec_supervisor
         with kb.connect_closing() as conn:
@@ -1674,11 +1689,13 @@ class TestResourceThresholds:
                                       "mem_available_pct_min": 10, "mem_available_mib_min": 1536,
                                       "swap_used_pct": 90, "load_per_cpu": 2.0, "kanban_wal_mib": 1}}
 
-    def _patch(self, monkeypatch, *, used, inodes, avail_kb, swap_free_kb, load):
+    def _patch(self, monkeypatch, *, used, inodes, avail_kb, swap_free_kb, load,
+               psi=0.0, total_kb=8_000_000):
         monkeypatch.setattr(shc, "_statvfs", lambda path: _Vfs(used, inodes))
-        monkeypatch.setattr(shc, "_meminfo", lambda: {"MemTotal": 8_000_000, "MemAvailable": avail_kb,
+        monkeypatch.setattr(shc, "_meminfo", lambda: {"MemTotal": total_kb, "MemAvailable": avail_kb,
                                                      "SwapTotal": 4_000_000, "SwapFree": swap_free_kb})
         monkeypatch.setattr(shc, "_loadavg5", lambda: load)
+        monkeypatch.setattr(shc, "_psi_some_avg60", lambda: psi)
         monkeypatch.setattr(os, "cpu_count", lambda: 4)
 
     def test_within_thresholds_is_healthy(self, kanban_home, tmp_path, monkeypatch):
