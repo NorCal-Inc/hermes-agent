@@ -115,12 +115,13 @@ def defuse_state_phrases(text: str) -> str:
 
 
 def kanban_continuity_state() -> tuple[str, str | None]:
-    """Return bounded shared-system Kanban continuity without task bodies.
+    """Return bounded shared-system Kanban continuity as identifiers and state.
 
     Boot must answer "what is currently in flight?" from the canonical task
     database, not from model memory, old checkpoints, tmux panes, or Codex
-    session history. Company-scoped task bodies/titles are intentionally not
-    loaded here. Only shared-system assignees are eligible.
+    session history. No free text from task records (title, body, summary,
+    error) is emitted: a shared-lane assignee does not prove the text is free of
+    company data (INC-2026-11-27-01). Only shared-system assignees are eligible.
     """
     if not KANBAN_DB.exists():
         return "KANBAN CONTINUITY: UNAVAILABLE — canonical kanban.db is missing", str(KANBAN_DB)
@@ -210,6 +211,7 @@ def kanban_continuity_state() -> tuple[str, str | None]:
             "KANBAN CONTINUITY: canonical live task state",
             f"source={KANBAN_DB}",
             "rule=use this before recall/checkpoints/Codex-session forensics when asked for current task status",
+            "text=task titles, summaries and errors are withheld; read one in-scope card with: hermes kanban show <id>",
         ]
 
         # Executive attention summary: make the governing interpretation
@@ -221,7 +223,7 @@ def kanban_continuity_state() -> tuple[str, str | None]:
         for r in by_id.values():
             rr = latest_runs.get(r["id"])
             summary = ((rr["summary"] if rr else None) or "").strip().replace("\n", " ")
-            error = ((rr["error"] if rr else None) or r["last_failure_error"] or "").strip().replace("\n", " ")
+            error = ((rr["error"] if rr else None) or r["last_failure_error"] or "").strip()
             fail_verdict = bool(re.match(r"\s*(FAIL|NO[- ]GO)\b", summary, re.I))
             if r["status"] == "running":
                 rank = 0
@@ -238,26 +240,19 @@ def kanban_continuity_state() -> tuple[str, str | None]:
             else:
                 continue
             ts = r["last_heartbeat_at"] or r["completed_at"] or r["started_at"] or r["created_at"] or 0
-            attention.append((rank, -ts, r, reason, summary, error))
+            attention.append((rank, -ts, r, reason))
         attention.sort(key=lambda x: (x[0], x[1]))
         if attention:
-            _, _, primary, primary_reason, primary_summary, primary_error = attention[0]
+            _, _, primary, primary_reason = attention[0]
             lines.append(
                 "PRIMARY CURRENT TASK — use this first for generic current-task/status questions; "
                 "do not substitute older unresolved work unless the user names it:"
             )
-            lines.append(
-                f"  {primary['id']} | {primary_reason} | title={primary['title']}"
-            )
-            detail = primary_summary or primary_error
-            if detail:
-                if len(detail) > 360:
-                    detail = detail[:357] + "..."
-                lines.append(f"    detail={detail}")
+            lines.append(f"  {primary['id']} | {primary_reason}")
             if len(attention) > 1:
                 lines.append("SECONDARY ATTENTION — report only if relevant to the user's request:")
-                for _, _, r, reason, summary, error in attention[1:3]:
-                    lines.append(f"  {r['id']} | {reason} | title={r['title']}")
+                for _, _, r, reason in attention[1:3]:
+                    lines.append(f"  {r['id']} | {reason}")
         else:
             lines.append("PRIMARY CURRENT TASK: no running/unresolved/failed-verification shared-system task in this window")
 
@@ -269,33 +264,16 @@ def kanban_continuity_state() -> tuple[str, str | None]:
             ),
         )
         for r in ordered:
-            failure = (r["last_failure_error"] or "").strip().replace("\n", " ")
-            if len(failure) > 180:
-                failure = failure[:177] + "..."
             lines.append(
                 f"TASK {r['id']} | {r['status']} | assignee={r['assignee']} | "
-                f"run={r['current_run_id'] or '-'} | heartbeat={_epoch_iso(r['last_heartbeat_at'])} | "
-                f"title={r['title']}"
+                f"run={r['current_run_id'] or '-'} | heartbeat={_epoch_iso(r['last_heartbeat_at'])}"
             )
-            if failure:
-                lines.append(f"  last_failure={failure}")
             rr = latest_runs.get(r["id"])
-            if rr:
-                summary = (rr["summary"] or "").strip().replace("\n", " ")
-                if len(summary) > 420:
-                    summary = summary[:417] + "..."
-                if rr["outcome"] or summary or rr["error"]:
-                    lines.append(
-                        f"  latest_run=id:{rr['id']} status:{rr['status'] or '-'} "
-                        f"outcome:{rr['outcome'] or '-'} ended:{_epoch_iso(rr['ended_at'])}"
-                    )
-                if summary:
-                    lines.append(f"  latest_summary={summary}")
-                if rr["error"]:
-                    err = str(rr["error"]).strip().replace("\n", " ")
-                    if len(err) > 220:
-                        err = err[:217] + "..."
-                    lines.append(f"  latest_error={err}")
+            if rr and (rr["outcome"] or rr["status"]):
+                lines.append(
+                    f"  latest_run=id:{rr['id']} status:{rr['status'] or '-'} "
+                    f"outcome:{rr['outcome'] or '-'} ended:{_epoch_iso(rr['ended_at'])}"
+                )
         if links:
             lines.append("TASK GRAPH:")
             seen_links = set()
