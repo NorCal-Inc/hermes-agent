@@ -291,6 +291,39 @@
           "alana---african-heartbeat"
         ]
       }
+    },
+    "historical_lead_aliases": {
+      "larry-clhubbard-lead": {
+        "company": "ENT-006",
+        "until": 1791158400
+      }
+    },
+    "card_work_scope_rule": "t_ae4762f3 (Christopher, 2026-12-14, batch repair of company_isolation naming false positives): dated, per-card attribution for a card that is NOT owned by a company lead at upload time but whose work IS one named company's own work. It only skips the foreign-token test for that one company, only for uploads before 'until' (UTC epoch; an upload at or after it is stale routing drift and flags again), never for a card owned by another company's lead, and never for the tokenless runtime-file rule. It is a card-scope twin of historical_lead_aliases -- never add a worker or catch-all profile to a lead_profiles list instead.",
+    "card_work_scope": {
+      "t_b35c4eb6": {
+        "company": "ENT-004",
+        "until": 1797379200,
+        "recorded": "2026-12-14",
+        "evidence": "card body: 'Company: Orion Formation Services (lead: Olivia) ... Scope: that company's lane only'; attachment orion-node-finding.md read, Orion host/runtime only"
+      },
+      "t_7f417036": {
+        "company": "ENT-004",
+        "until": 1797379200,
+        "recorded": "2026-12-14",
+        "evidence": "card comment: 'Row: 1, Orion Formation Services' (Launch Board daily read); attachment orion-live-trace-2026-11-26.txt read, Orion hosts only"
+      },
+      "t_3e9b5ff9": {
+        "company": "ENT-004",
+        "until": 1797379200,
+        "recorded": "2026-12-14",
+        "evidence": "repair of Orion redirect-header work (t_d8195cee/t_1ca4cad1); child t_330a4a9b adjudicated 2026-12-03 under Christopher full auth that attachments 4078/4079 are Orion's own evidence; both files read, Orion hosts/policy only"
+      },
+      "t_c74fb1e5": {
+        "company": "ENT-004",
+        "until": 1797465600,
+        "recorded": "2026-12-15",
+        "evidence": "card body Part 3: 'START WITH THE ORION FUNNEL ... produce a table of what actually exists for that job' (Christopher direct order, 2026-12-15, duplicate-card-storm audit); attachment orion_before.txt read, Orion funnel job card ids/titles/status only, no other entity token present; card owned by 'default' (claude-lane), not a company lead; adjudicated by erika 2026-12-15 (fingerprint bb41d815ce692654), folded into this batch per her routing comment"
+      }
     }
   },
   "max_recovery_mutations_per_pass": 1,

@@ -3250,6 +3250,17 @@ class CompanyIsolation(Invariant):
                 out.append(Finding(self.name, "entity-registry", f"registry_check_failed:rc={rc}", {}))
         companies = cfg.get("companies") or {}
         lead_to_company = {lead: cid for cid, spec in companies.items() for lead in spec.get("lead_profiles", [])}
+        # Dated, per-identity and per-card attribution (t_ae4762f3, Christopher,
+        # 2026-12-14/15): neither map ever widens lead_profiles. historical_lead_aliases
+        # resolves a dead lead-profile name back to its company, only for uploads
+        # before its own 'until'. card_work_scope is the card-scope twin: it names a
+        # single company whose OWN work a non-lead card (default/erika shared lane)
+        # is legitimately doing, only while no company lead owns the card and only
+        # for uploads before 'until'. Both affect only the foreign-token test below;
+        # neither ever touches the tokenless runtime-file branch, which stays
+        # owner-independent (t_da03ad37) and keeps firing regardless of either map.
+        historical_lead_aliases = cfg.get("historical_lead_aliases") or {}
+        card_work_scope = cfg.get("card_work_scope") or {}
         watch_since = int(cfg.get("isolation_watch_since") or 0)
         counts: dict[str, int] = {}
         with ctx.kanban() as conn:
@@ -3321,7 +3332,17 @@ class CompanyIsolation(Invariant):
                             break
                         owner_token = assignee
                 owner = lead_to_company.get(owner_token or "")
-                foreign = [cid for cid, spec in companies.items() if cid != owner
+                effective_owner = owner
+                if effective_owner is None:
+                    alias_entry = historical_lead_aliases.get(owner_token or "")
+                    if isinstance(alias_entry, dict) and int(row["created_at"] or 0) < int(alias_entry.get("until") or 0):
+                        effective_owner = alias_entry.get("company")
+                scoped_company = None
+                if effective_owner is None:
+                    scope_entry = card_work_scope.get(row["task_id"])
+                    if isinstance(scope_entry, dict) and int(row["created_at"] or 0) < int(scope_entry.get("until") or 0):
+                        scoped_company = scope_entry.get("company")
+                foreign = [cid for cid, spec in companies.items() if cid != effective_owner and cid != scoped_company
                            and any(tok in name for tok in spec.get("tokens", []))]
                 runtime = (owner is None and (name.endswith(recovery_lane._HARVEST_DENIED_SUFFIXES)
                                               or name.startswith(".env") or ".log." in name))

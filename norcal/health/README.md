@@ -72,9 +72,18 @@ route `company`: no shared Kanban card is ever created, and the shared alert is 
 routes to the owning Team Leader. Re-pin with `company_probe_authorization_digest` only after a recorded
 authorization change.
 
-**Company isolation** findings (another company's files on a lead card; company-named or runtime-state
-files on a non-company card; the historical inventory) are `unsafe`: never covered by a governed exception,
+**Company isolation** findings (another company's files on a lead card; a tokenless runtime-state file on
+any card whichever company owns it, because it cannot be attributed to a company at all; the historical
+inventory) are `unsafe`: never covered by a governed exception,
 escalated at once. Filenames are never recorded — card ids and counts only.
+
+A card that no company lead owns, but whose work is one named company's own work (a repair, audit or sweep
+card whose subject IS that company), can have that attribution recorded — dated, per card, one company — in
+`company_isolation.card_work_scope` (t_ae4762f3). It suppresses only that company's foreign-token test, only
+for uploads before its `until`, only while no company lead owns the card, and never the tokenless
+runtime-file rule; another company's token on the same card still flags. It is a card-scope twin of
+`historical_lead_aliases`, never a substitute for a `lead_profiles` entry — a worker or catch-all profile
+must never be added to a lead list to silence a finding.
 
 ### F3 bounded recovery classes — LIVE AUTHORIZED (Christopher, 2026-09-19)
 

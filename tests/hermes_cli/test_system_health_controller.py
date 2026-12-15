@@ -2499,6 +2499,116 @@ class TestCompanyIsolation:
         assert findings[0].detail["count"] == "1"
         assert all(f.unsafe for f in findings)
 
+    def test_card_work_scope_clears_own_company_work_by_non_lead_card(self, kanban_home):
+        """t_ae4762f3: a shared-lane card (default/erika, not any lead) doing one
+        named company's own work is not a cross-company read just because the
+        filename carries that company's token."""
+        with kb.connect_closing() as conn:
+            shared_card = kb.create_task(conn, title="orion audit by shared lane", assignee="default")
+            kb.add_attachment(conn, shared_card, filename="orion_before.txt",
+                              stored_path="/tmp/i", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["card_work_scope"] = {
+            shared_card: {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert findings == [], [(f.subject, f.signature, f.detail) for f in findings]
+
+    def test_card_work_scope_does_not_exempt_other_companies_tokens(self, kanban_home):
+        """The scope names exactly one company; a different company's token on the
+        same card still flags."""
+        with kb.connect_closing() as conn:
+            shared_card = kb.create_task(conn, title="orion audit by shared lane", assignee="default")
+            kb.add_attachment(conn, shared_card, filename="orion_before.txt",
+                              stored_path="/tmp/i", size=1, uploaded_by="agent")
+            kb.add_attachment(conn, shared_card, filename="logos-leak.txt",
+                              stored_path="/tmp/j", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["card_work_scope"] = {
+            shared_card: {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert _signatures(findings) == [(shared_card, "boundary_attachments_on_card")]
+        assert findings[0].detail["count"] == "1"
+
+    def test_card_work_scope_is_dated_and_stops_covering_after_until(self, kanban_home):
+        """A scope entry only covers uploads before its own 'until'; a later
+        upload on the same card re-flags (stale routing drift)."""
+        with kb.connect_closing() as conn:
+            shared_card = kb.create_task(conn, title="orion audit by shared lane", assignee="default")
+            kb.add_attachment(conn, shared_card, filename="orion_before.txt",
+                              stored_path="/tmp/i", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["card_work_scope"] = {
+            shared_card: {"company": "ENT-004", "until": int(time.time()) - 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert _signatures(findings) == [(shared_card, "boundary_attachments_on_card")]
+
+    def test_card_work_scope_never_exempts_a_lead_owned_card(self, kanban_home):
+        """A card currently owned by a DIFFERENT company's lead must never be
+        cleared by a card_work_scope entry naming yet another company -- scope
+        only ever applies when no company lead owns the card at upload time."""
+        with kb.connect_closing() as conn:
+            logos_card = kb.create_task(conn, title="logos work", assignee="logos_covenant_lead")
+            kb.add_attachment(conn, logos_card, filename="orion-leak.txt",
+                              stored_path="/tmp/k", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["card_work_scope"] = {
+            logos_card: {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert _signatures(findings) == [(logos_card, "boundary_attachments_on_card")]
+
+    def test_card_work_scope_never_exempts_runtime_tokenless_files(self, kanban_home):
+        """LIMITS: card_work_scope must never reach the tokenless runtime-file
+        branch, which stays owner-independent (t_da03ad37)."""
+        with kb.connect_closing() as conn:
+            shared_card = kb.create_task(conn, title="orion audit by shared lane", assignee="default")
+            kb.add_attachment(conn, shared_card, filename="run.log",
+                              stored_path="/tmp/l", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["card_work_scope"] = {
+            shared_card: {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert _signatures(findings) == [(shared_card, "boundary_attachments_on_card")]
+
+    def test_historical_lead_alias_resolves_dead_lead_name_to_its_company(self, kanban_home):
+        """A dead/retired lead-profile name not modelled in lead_profiles still
+        clears its own company's token while the alias is live (dated)."""
+        with kb.connect_closing() as conn:
+            card = kb.create_task(conn, title="old orion lead card", assignee="old_orion_lead_name")
+            kb.add_attachment(conn, card, filename="orion-readback.json",
+                              stored_path="/tmp/m", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["historical_lead_aliases"] = {
+            "old_orion_lead_name": {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert findings == [], [(f.subject, f.signature, f.detail) for f in findings]
+
+    def test_historical_lead_alias_never_widens_to_other_companies(self, kanban_home):
+        """The alias names exactly one company; a foreign company's token on the
+        same card still flags."""
+        with kb.connect_closing() as conn:
+            card = kb.create_task(conn, title="old orion lead card", assignee="old_orion_lead_name")
+            kb.add_attachment(conn, card, filename="logos-leak.txt",
+                              stored_path="/tmp/n", size=1, uploaded_by="agent")
+        config = self._config(0)
+        config["company_isolation"]["historical_lead_aliases"] = {
+            "old_orion_lead_name": {"company": "ENT-004", "until": int(time.time()) + 3600}
+        }
+        runner = lambda argv, timeout: (0, "")
+        findings = shc.CompanyIsolation().check(_ctx(kanban_home, config=config, run_command=runner))
+        assert _signatures(findings) == [(card, "boundary_attachments_on_card")]
+
 
 # ---------------------------------------------------------------------------
 # F3 — bounded recovery classes (Christopher, 2026-09-14): build and test only.
