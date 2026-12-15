@@ -5492,6 +5492,19 @@ def release_dead_stop(
         _append_event(conn, task_id, "dead_stop_released", {"by": by})
         add_comment(conn, task_id, by or "operator",
                     "Dead stop released; one more repair allowed.")
+        # 2026-12-15 (t_b3296340): the dead stop closed this repair's
+        # validation-loop recheck (subject_inactive). Without re-arming it the
+        # released card was refused "validation_loop_missing" on every claim,
+        # forever. Re-arm it so the release actually returns the card to work.
+        if conn.execute(
+            "SELECT 1 FROM task_relations WHERE from_task_id = ? AND relation = ? LIMIT 1",
+            (task_id, RELATION_REPAIRS),
+        ).fetchone() is not None and conn.execute(
+            "SELECT 1 FROM observation_timers WHERE task_id = ? AND kind = ? "
+            "AND state = ? LIMIT 1",
+            (task_id, VALIDATION_LOOP_TIMER_KIND, OBSERVATION_STATE_OBSERVING),
+        ).fetchone() is None:
+            arm_observation_timer(conn, task_id, kind=VALIDATION_LOOP_TIMER_KIND)
     return unblock_task(conn, task_id)
 
 
