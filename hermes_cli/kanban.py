@@ -1544,10 +1544,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    raw_tenant = getattr(args, "tenant", None)
+    force = bool(getattr(args, "force", False))
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result, raw_tenant)):
+        return _err("kanban edit: provide --title, --body, --priority, --tenant, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -1555,6 +1557,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            tenant=kb.EDIT_TENANT_UNSET if raw_tenant is None else raw_tenant,
+            force=force,
         )
     return _ok_or_err(
         ok,

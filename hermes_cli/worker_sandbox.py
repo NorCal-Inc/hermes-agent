@@ -553,7 +553,9 @@ def wrap(
     if task_id:
         from hermes_cli import kanban_db as kb
         board = (env or {}).get("HERMES_KANBAN_BOARD", "").strip() or None
-        attachments_dir = kb.task_attachments_dir(str(task_id), board=board)
+        attachments_dir = kb.task_attachments_dir(
+            str(task_id), board=board, tenant=getattr(task, "tenant", None),
+        )
         attachments_dir.mkdir(parents=True, exist_ok=True)
     prefix = build_bwrap_argv(
         lane, profile, profile_home, workspace, manifest,

@@ -251,7 +251,7 @@ def _build_claude_task_prompt(task: kb.Task, context: str = "") -> str:
         "- Treat read-only/no-mutation wording as binding.",
         "- Never print or expose secrets or credential values.",
         "- If a file/brief/artifact is requested, write it into this card's attachment "
-        f"directory: {kb.task_attachments_dir(task.id)}. Only that directory and a "
+        f"directory: {kb.task_attachments_dir(task.id, tenant=task.tenant)}. Only that directory and a "
         "workspace owned by this card are ever attached; shared logs, databases and "
         "other files are not evidence.",
         "- Run the narrow verification appropriate to the task before stopping.",
@@ -643,7 +643,7 @@ def _task_owned_workspace(task: kb.Task) -> Optional[Path]:
     if not task.workspace_path:
         return None
     root = Path(task.workspace_path).expanduser().resolve(strict=False)
-    if root == (kb.workspaces_root() / task.id).resolve(strict=False):
+    if root == (kb.tenant_workspaces_root(task.tenant) / task.id).resolve(strict=False):
         return root
     if (
         task.workspace_kind == "worktree"
@@ -698,7 +698,7 @@ def _register_attachment_dir_files(conn, task_id: str) -> list[str]:
     alone. Register any untracked regular files in that task-scoped directory
     without copying or renaming them. Idempotent on stored_path.
     """
-    root = kb.task_attachments_dir(task_id)
+    root = kb.task_attachments_dir_for(conn, task_id)
     if not root.is_dir():
         return []
     try:
@@ -838,7 +838,7 @@ def run_codex_verifier(task_id: str) -> int:
             # Verifiers execute from the governed Kanban scratch root regardless
             # of the target repository path. This preserves execution.allowed_roots
             # while Codex may inspect the target by absolute path without making it writable.
-            verifier_cwd = kb.workspaces_root() / task.id / "atlas-verify"
+            verifier_cwd = kb.tenant_workspaces_root(task.tenant) / task.id / "atlas-verify"
             verifier_cwd.mkdir(parents=True, exist_ok=True)
             cwd = str(verifier_cwd)
         except Exception as exc:
@@ -978,7 +978,7 @@ def run_claude_verifier(task_id: str) -> int:
         try:
             # Same scratch-root posture as the Codex verifier: never the
             # target repository path, which stays read-only by omission.
-            verifier_cwd = kb.workspaces_root() / task.id / "claude-verify"
+            verifier_cwd = kb.tenant_workspaces_root(task.tenant) / task.id / "claude-verify"
             verifier_cwd.mkdir(parents=True, exist_ok=True)
             cwd = str(verifier_cwd)
         except Exception as exc:
@@ -1191,7 +1191,7 @@ def run_claude_executor(task_id: str) -> int:
                 reason=(
                     "Direct Claude executor exited successfully but the task required an "
                     "attached artifact and no changed workspace file was produced. "
-                    f"Evidence must be written into {kb.task_attachments_dir(task_id)}"
+                    f"Evidence must be written into {kb.task_attachments_dir_for(conn, task_id)}"
                     + ("" if harvest_root is not None else
                        "; this card's workspace is not task-owned, so nothing in it "
                        "is attached automatically.")

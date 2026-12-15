@@ -799,7 +799,11 @@ def resolve_workspace(task: Task, *, board: Optional[str] = None) -> Path:
     if kind == "worktree":
         return _resolve_worktree_workspace(task, board=board)[0]
     if kind == "scratch" and not task.workspace_path:
-        p = _kb.workspaces_root(board=board) / task.id
+        # F6: company-scoped cards land under their tenant's root
+        # (<workspaces_root>/tenants/<seg>/<id>); shared/tenantless keep the
+        # legacy board-level path. Both are strict descendants of
+        # workspaces_root, so managed-scratch containment is unchanged.
+        p = _kb.tenant_workspaces_root(task.tenant, board=board) / task.id
     elif kind == "scratch":
         # Legacy explicit-path scratch tasks get the same absolute-path guard
         # as dir: — same threat model.

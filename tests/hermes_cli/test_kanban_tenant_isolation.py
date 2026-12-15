@@ -79,8 +79,17 @@ def _events(conn, tid, kind):
 
 class TestPredicate:
     @pytest.mark.parametrize("tenant", [None, "", "   "])
-    def test_untagged_task_is_open_to_any_profile(self, tenant):
-        for who in ("orion_lead", "glass_pepper_lead", "untagged_worker", "erika", "default"):
+    def test_untenanted_task_refuses_company_profiles(self, tenant):
+        """F3 fail-closed: a tenantless card is NOT a free pass for a company
+        profile — uncertain scope is forbidden. Shared and untagged profiles
+        keep their pre-existing access (untagged profiles never had a lane to
+        enforce, and shared carriers execute any lane)."""
+        for who in ("orion_lead", "glass_pepper_lead", "orion_worker"):
+            c = kb.tenant_claim_conflict(tenant, who)
+            assert c is not None, f"{who} must be refused on a tenantless card"
+            assert c["reason"] == "untenanted_task_company_profile"
+            assert c["task_tenant"] is None
+        for who in ("untagged_worker", "erika", "default", "claude", "atlas"):
             assert kb.tenant_claim_conflict(tenant, who) is None
 
     def test_same_company_allowed_case_insensitively(self):
@@ -131,7 +140,17 @@ class TestAssignmentDoors:
             assert kb.create_task(conn, title="a", assignee="orion_lead", tenant="orion")
             assert kb.create_task(conn, title="b", assignee="erika", tenant="orion")
             assert kb.create_task(conn, title="c", assignee="default", tenant="orion")
-            assert kb.create_task(conn, title="d", assignee="glass_pepper_lead")  # untagged card
+            assert kb.create_task(conn, title="d", assignee="untagged_worker")  # untagged card, untagged profile
+            assert kb.create_task(conn, title="e", assignee="glass_pepper_lead", tenant="glass-pepper")
+
+    def test_create_refuses_company_assignee_without_tenant(self, kanban_home):
+        """F3 fail-closed at the creation door: a company profile cannot be
+        handed a tenantless card (the F3a backfill makes tenant=the profile's
+        lane the explicit, required spelling)."""
+        with kb.connect_closing() as conn:
+            with pytest.raises(ValueError, match="untenanted_task_company_profile"):
+                kb.create_task(conn, title="x", assignee="orion_lead")
+            assert kb.list_tasks(conn) == []
 
     def test_assign_refuses_cross_company(self, kanban_home):
         with kb.connect_closing() as conn:
@@ -149,7 +168,9 @@ class TestAssignmentDoors:
 def _tagged_ready(conn, *, assignee, tenant="orion"):
     """A ready card whose lane disagrees with its assignee, created past the
     write-time door the way a legacy row or manual SQL would."""
-    tid = kb.create_task(conn, title="lane test", assignee=assignee)
+    lane = kb._profile_lane(assignee)
+    create_tenant = lane if lane not in (None, kb.TENANT_SHARED) else None
+    tid = kb.create_task(conn, title="lane test", assignee=assignee, tenant=create_tenant)
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (tenant, tid))
     return tid
@@ -294,6 +315,121 @@ class TestProfileCompanyFromDisk:
     def test_default_is_shared_and_missing_profile_is_untagged(self, profile_env):
         assert _real_profile_company("default") == profiles.SHARED_LANE
         assert _real_profile_company("nobody_here") is None
+
+
+# ---------------------------------------------------------------------------
+# F3 fail-closed: a company profile may not hold or act on a tenantless card
+# ---------------------------------------------------------------------------
+
+class TestFailClosedUntenanted:
+    def test_assign_company_lead_to_untenanted_card_refused(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="shared card", assignee="erika")
+            with pytest.raises(ValueError, match="untenanted_task_company_profile"):
+                kb.assign_task(conn, tid, "orion_lead")
+            assert kb.get_task(conn, tid).assignee == "erika"
+
+    def test_claim_refused_on_legacy_untenanted_company_card(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="legacy row", assignee="erika")
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET assignee = 'orion_lead' WHERE id = ?", (tid,))
+            assert kb.claim_task(conn, tid) is None
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready" and task.claim_lock is None
+            refusal = _events(conn, tid, "execution_refused")[-1]
+            assert refusal.payload["reason"] == "untenanted_task_company_profile"
+            assert refusal.payload["source"] == "claim_task"
+
+    def test_dispatch_skips_untenanted_company_card(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="legacy row", assignee="erika")
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET assignee = 'glass_pepper_lead' WHERE id = ?", (tid,))
+            spawned = []
+            r = kb.dispatch_once(conn, spawn_fn=lambda t, w, board=None: spawned.append(t.id))
+            assert spawned == []
+            assert (tid, "glass_pepper_lead", "untenanted_task_company_profile") in r.skipped_tenant_conflict
+            assert kb.get_task(conn, tid).status == "ready"
+            assert _events(conn, tid, "claim_refused_tenant_conflict")[-1].payload["reason"] == (
+                "untenanted_task_company_profile")
+
+    def test_recovery_lane_carrier_not_blocked_by_fail_closed_gate(self, kanban_home):
+        """Boot constraint 15: the recovery executor rides the shared ``default``
+        carrier, so a tenantless repair card must stay claimable/greenable by
+        it — the gate must only refuse COMPANY-LANE profiles."""
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="tenantless repair", assignee="default",
+                executor_lane="claude_recovery", recovery_gate_cmd="true",
+            )
+            task = kb.get_task(conn, tid)
+            assert task.tenant is None and task.assignee == "default"
+            assert kb.tenant_claim_conflict(None, "default") is None
+            assert kb.claim_task(conn, tid) is not None
+
+    def test_recovery_lane_claim_does_not_grant_company_profile_access(self, kanban_home):
+        with kb.connect_closing() as conn:
+            kb.create_task(
+                conn, title="tenantless repair", assignee="default",
+                executor_lane="claude_recovery", recovery_gate_cmd="true",
+            )
+            assert kb.tenant_claim_conflict(None, "orion_lead") is not None
+            assert kb.tenant_claim_conflict(None, "default") is None
+
+
+# ---------------------------------------------------------------------------
+# F3a supported write path: `hermes kanban edit --tenant`
+# ---------------------------------------------------------------------------
+
+class TestTenantEditDoor:
+    def test_edit_sets_tenant_with_audit_event(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="legacy row", assignee="erika")
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET assignee = 'orion_lead' WHERE id = ?", (tid,))
+            assert kb.edit_task(conn, tid, tenant="orion") is True
+            assert kb.get_task(conn, tid).tenant == "orion"
+            ev = _events(conn, tid, "tenant_set")[-1]
+            assert ev.payload["previous"] is None and ev.payload["tenant"] == "orion"
+            assert ev.payload["forced"] is False
+
+    def test_edit_refuses_tenant_outside_assignee_lane(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="orion card", assignee="orion_lead", tenant="orion")
+            with pytest.raises(ValueError, match="tenant_mismatch"):
+                kb.edit_task(conn, tid, tenant="glass-pepper")
+            assert kb.get_task(conn, tid).tenant == "orion"
+            assert _events(conn, tid, "tenant_set") == []
+
+    def test_edit_clear_requires_force_for_company_profile(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="orion card", assignee="orion_lead", tenant="orion")
+            with pytest.raises(ValueError, match="untenanted_task_company_profile"):
+                kb.edit_task(conn, tid, tenant="")
+            assert kb.get_task(conn, tid).tenant == "orion"
+            assert kb.edit_task(conn, tid, tenant="", force=True) is True
+            assert kb.get_task(conn, tid).tenant is None
+            ev = _events(conn, tid, "tenant_set")[-1]
+            assert ev.payload["previous"] == "orion" and ev.payload["tenant"] is None
+            assert ev.payload["forced"] is True
+
+    def test_edit_without_tenant_leaves_tenant_untouched(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="orion card", assignee="orion_lead", tenant="orion")
+            assert kb.edit_task(conn, tid, title="renamed") is True
+            assert kb.get_task(conn, tid).tenant == "orion"
+            assert _events(conn, tid, "tenant_set") == []
+
+    def test_edit_tenant_normalizes_and_noops_idempotently(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="legacy", assignee="erika")
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET assignee = 'orion_lead' WHERE id = ?", (tid,))
+            assert kb.edit_task(conn, tid, tenant="  Orion ") is True
+            assert kb.get_task(conn, tid).tenant == "orion"
+            assert kb.edit_task(conn, tid, tenant="orion") is True
+            assert len(_events(conn, tid, "tenant_set")) == 2
 
 
 def test_tenant_refusal_is_not_lifecycle_progress():

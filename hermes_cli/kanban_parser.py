@@ -309,6 +309,11 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--tenant",
+             help="Set the task's tenant lane (canonical company slug; '' clears it to NULL). "
+                  "Validated against the assignee's company lane unless --force. F3a backfill path."),
+        _arg("--force", action="store_true",
+             help="Skip the lane validation for --tenant (operator rollback escape hatch; audited)"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),

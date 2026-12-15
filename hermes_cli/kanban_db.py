@@ -1041,9 +1041,79 @@ def attachments_root(board: Optional[str] = None) -> Path:
     return _board_path("HERMES_KANBAN_ATTACHMENTS_ROOT", board, ("kanban", "attachments"), "attachments")
 
 
-def task_attachments_dir(task_id: str, board: Optional[str] = None) -> Path:
-    """Return the per-task attachment directory ``<root>/<task_id>/``."""
-    return attachments_root(board=board) / task_id
+def task_attachments_dir(
+    task_id: str, board: Optional[str] = None, *, tenant: Optional[str] = None,
+) -> Path:
+    """Return the per-task attachment directory ``<root>/<task_id>/``.
+
+    F6 (INC-2026-12-02-PROP): company-scoped cards write under their tenant
+    root (``<attachments_root>/tenants/<seg>/<task_id>``); ``tenant=None`` or
+    ``shared`` keeps the legacy ``<attachments_root>/<task_id>``. Full
+    isolation requires the caller to pass the card's tenant — use
+    :func:`task_attachments_dir_for` when only a connection + id are at hand.
+    """
+    return tenant_attachments_root(tenant, board=board) / task_id
+
+
+def task_attachments_dir_for(
+    conn: sqlite3.Connection, task_id: str, board: Optional[str] = None,
+) -> Path:
+    """Tenant-aware attachment dir for an existing card (looks up its tenant)."""
+    return task_attachments_dir(task_id, board=board, tenant=task_tenant(conn, task_id))
+
+
+def task_tenant(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """The card's tenant, or ``None`` when the card is unknown/tenantless.
+
+    Tolerant of stub connections (recovery-lane harnesses pass ``object()``):
+    an unreadable row degrades to the legacy shared root, never an exception.
+    """
+    try:
+        row = conn.execute("SELECT tenant FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        return row["tenant"]
+    except (TypeError, IndexError, KeyError):
+        return None
+
+
+def _tenant_root_segment(tenant: Optional[str]) -> Optional[str]:
+    """Filesystem segment for a company tenant's isolated root (F6).
+
+    ``None`` for the shared lane / tenantless cards — they keep the legacy
+    board-level root, so nothing migrates. A company lane gets a deterministic
+    path-safe segment: readable slug plus a short hash of the canonical lane,
+    so two lanes that sanitize to the same slug can never share a directory.
+    """
+    lane = _normalize_lane(tenant)
+    if lane is None or lane == TENANT_SHARED:
+        return None
+    slug = re.sub(r"[^a-z0-9._-]+", "_", lane).strip("._-")[:40] or "tenant"
+    digest = hashlib.sha256(lane.encode("utf-8")).hexdigest()[:8]
+    return f"{slug}-{digest}"
+
+
+def tenant_workspaces_root(tenant: Optional[str], board: Optional[str] = None) -> Path:
+    """Workspace root for *tenant*: ``<workspaces_root>/tenants/<seg>`` for a
+    company lane, the legacy board root for shared/tenantless (F6).
+
+    Still a strict descendant of :func:`workspaces_root`, so managed-scratch
+    containment checks and cleanup keep working unchanged.
+    """
+    root = workspaces_root() if board is None else workspaces_root(board=board)
+    seg = _tenant_root_segment(tenant)
+    return root if seg is None else root / "tenants" / seg
+
+
+def tenant_attachments_root(tenant: Optional[str], board: Optional[str] = None) -> Path:
+    """Attachment root for *tenant* (F6); same legacy fallback and containment
+    guarantee (strict descendant of :func:`attachments_root`) as workspaces."""
+    root = attachments_root() if board is None else attachments_root(board=board)
+    seg = _tenant_root_segment(tenant)
+    return root if seg is None else root / "tenants" / seg
 
 
 def worker_logs_dir(board: Optional[str] = None) -> Path:
@@ -2495,9 +2565,18 @@ def tenant_claim_conflict(
 
     Pure on its inputs apart from the profile-lane lookup, so every door can
     ask the same question and get the same answer.
+
+    F3 fail-closed (INC-2026-12-02-PROP): a tenantless card (``tenant`` NULL,
+    blank or whitespace) is NOT a shared lane a company profile may enter.
+    Uncertain scope is forbidden — a profile tagged ``company: <x>`` may act
+    only on cards explicitly in lane ``<x>``, so a NULL-tenant card is refused
+    with ``untenanted_task_company_profile`` until F3a backfills its lane.
+    Shared-lane profiles (``default`` carrier, ``claude``/``atlas`` shorthands,
+    Erika) and untagged profiles keep their pre-existing access: for them this
+    mirrors the shared-lane carve-out, not a bypass.
     """
     lane = _normalize_lane(task_tenant)
-    if lane is None or assignee is None:
+    if assignee is None:
         return None
     profile_lane = _profile_lane(assignee)
     base = {
@@ -2507,6 +2586,13 @@ def tenant_claim_conflict(
     }
     if profile_lane == TENANT_SHARED:
         return None
+    if lane is None:
+        if profile_lane is None:
+            # Untagged profile on a tenantless card: unchanged (no lane exists
+            # to enforce on either side). Unknown scope stays forbidden the
+            # moment a card declares a company — see below.
+            return None
+        return {"reason": "untenanted_task_company_profile", **base}
     if profile_lane is None:
         return {"reason": "tenant_unknown_profile", **base}
     if lane == TENANT_SHARED:
@@ -7306,7 +7392,7 @@ def store_attachment_bytes(
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
     safe_name = _safe_attachment_name(filename)
-    dest_dir = task_attachments_dir(task_id, board=board)
+    dest_dir = task_attachments_dir_for(conn, task_id, board=board)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = _collision_free_path(dest_dir, safe_name)
     dest_path.write_bytes(data)
@@ -15202,7 +15288,7 @@ def _persist_scratch_completion_artifacts(
     except OSError:
         return
 
-    attachment_dir = task_attachments_dir(task_id, board=board)
+    attachment_dir = task_attachments_dir_for(conn, task_id, board=board)
     persisted: list[str] = []
     used_destinations: set[Path] = set()
     changed = False
@@ -15343,19 +15429,38 @@ def _ensure_approval_telegram_subscription(conn: sqlite3.Connection, task_id: st
         _log.warning("approval Telegram auto-subscribe failed for %s: %s", task_id, exc)
 
 
+EDIT_TENANT_UNSET: Any = object()
+
+
 def edit_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    tenant: Any = EDIT_TENANT_UNSET, force: bool = False,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``tenant`` (F3a supported write path): pass a lane slug to set the card's
+    tenant, or ``""``/whitespace to clear it (NULL). Omitted
+    (``EDIT_TENANT_UNSET``) leaves the tenant untouched — passing ``None``
+    explicitly clears it. The new lane is validated through
+    :func:`_assert_assignee_in_lane` against the card's current assignee (a
+    company profile may not be left holding a card outside its lane), unless
+    ``force=True`` — the operator rollback escape hatch, recorded as
+    ``forced: true`` in the event. Every change appends a ``tenant_set`` event
+    carrying ``previous`` → ``tenant`` so the write is reversible.
+    """
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
     ]
+    tenant_set = tenant is not EDIT_TENANT_UNSET
     with write_txn(conn):
-        status = _task_status(conn, task_id)
+        row = conn.execute(
+            "SELECT status, assignee, tenant FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        status = row["status"] if row is not None else None
         if status is None or (result is not None and status != "done"):
             return False
         assignments = []
@@ -15364,6 +15469,17 @@ def edit_task(
             if value is not None:
                 assignments.append(f"{field} = ?")
                 params.append(value)
+        new_tenant: Optional[str] = None
+        if tenant_set:
+            new_tenant = _normalize_lane(tenant)
+            if not force:
+                _assert_assignee_in_lane(
+                    new_tenant, row["assignee"],
+                    context=f"cannot set tenant on {task_id!r}",
+                )
+            assignments.append("tenant = ?")
+            params.append(new_tenant)
+            changed_fields.append("tenant")
         if result is not None:
             assignments.append("result = ?")
             params.append(result)
@@ -15376,8 +15492,15 @@ def edit_task(
         )
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
+        if tenant_set:
+            _append_event(
+                conn, task_id, "tenant_set",
+                {"previous": row["tenant"], "tenant": new_tenant, "forced": bool(force)},
+            )
         if result is None:
-            non_priority_fields = [field for field in changed_fields if field != "priority"]
+            non_priority_fields = [
+                field for field in changed_fields if field not in ("priority", "tenant")
+            ]
             if non_priority_fields:
                 _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
         else:
@@ -19374,6 +19497,14 @@ def _purge_task_files(task_id: str) -> None:
     targets = []
     try:
         targets.append(task_attachments_dir(task_id))
+        # F6: the card row is gone by now, so its tenant cannot be looked up —
+        # sweep every tenant-scoped copy of this task id as well.
+        tenants_dir = attachments_root() / "tenants"
+        if tenants_dir.is_dir():
+            for seg in tenants_dir.iterdir():
+                candidate = seg / task_id
+                if seg.is_dir() and candidate.is_dir():
+                    targets.append(candidate)
         targets.append(worker_log_path(task_id))
     except Exception as exc:  # pragma: no cover - path resolution failure
         _log.warning("purge %s: cannot resolve file paths: %s", task_id, exc)
