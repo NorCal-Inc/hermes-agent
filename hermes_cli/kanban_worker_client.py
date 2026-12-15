@@ -21,6 +21,9 @@ OWNER_WAIT_S = 180.0
 _TRANSIENT_OWNER_STATES = frozenset({'draining', 'starting'})
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
+# How long a submitter redials a gateway that dropped (or refused a connection) before it gives up.
+REDIAL_WAIT_S = 600.0
+REDIAL_PAUSE_S = 3.0
 
 
 def admission_answer_budget():
@@ -33,25 +36,40 @@ def admission_answer_budget():
 
 
 async def run(params, board_db):
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, GatewayUnavailableError
+    from hermes_cli.gateway_client import (connect_gateway, GatewayClientError, GatewayRPCError,
+        GatewayUnavailableError)
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
         raise GatewayClientError('Kanban requires the assigned local profile owner')
     deadline = time.monotonic() + OWNER_WAIT_S
+    # Set once ``kanban.run`` is answered: from then on the owner holds the turn and a dropped socket
+    # (Discord health reconnects stall the owner loop and close every tui_gateway ws) only loses this
+    # submitter's view of it. Redialing and re-reading ``prompt.receipt`` is read-only, so it can never
+    # run the claim twice; crashing here instead spent the card's failure budget and opened repair cards.
+    state = {'accepted': None, 'sent': False}
+    redial_deadline = None
     while True:
         try:
             async with connect_gateway() as client:
-                # kanban.run subscribes this socket to the card's session, but only receipts matter
-                # here: discard the turn's events, or they fill the client's bounded queue and its
-                # reader stops, with the next receipt behind it.
                 drain = asyncio.create_task(_discard(client.events))
                 try:
-                    return await _submit_claim(client, params, board_db)
+                    return await _submit_claim(client, params, board_db, state)
                 finally:
                     drain.cancel()
         except GatewayUnavailableError as exc:
             if exc.state not in _TRANSIENT_OWNER_STATES or time.monotonic() >= deadline:
                 raise
             await asyncio.sleep(1)
+        except (GatewayClientError, OSError) as exc:
+            # Retry only when no claim write is in doubt: a drop after the claim was sent but before
+            # it was answered stays an unknown outcome and surfaces as before.
+            if isinstance(exc, GatewayRPCError) or (state['sent'] and state['accepted'] is None):
+                raise
+            now = time.monotonic()
+            if redial_deadline is None:
+                redial_deadline = now + REDIAL_WAIT_S
+            if now >= redial_deadline:
+                raise
+            await asyncio.sleep(REDIAL_PAUSE_S)
 
 
 async def _discard(events):
@@ -59,7 +77,7 @@ async def _discard(events):
         await events.get()
 
 
-async def _submit_claim(client, params, board_db):
+async def _submit_claim(client, params, board_db, state=None):
     from hermes_cli.gateway_client import GatewayClientError
     db = str(await asyncio.to_thread(Path(board_db).resolve))
     # The owner answers only after it checks the claim and writes its ``owner_admitted`` marker
@@ -69,9 +87,13 @@ async def _submit_claim(client, params, board_db):
     # admission was left ``unknown``). The wait is still finite: once the marker commits,
     # ``enforce_max_runtime`` and TTL reclaim skip the run (``owner_reclaim_paused``), so an owner
     # that stalls after admitting is bounded only here. A hang-up fails the wait sooner.
-    accepted = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
+    state = {'accepted': None, 'sent': False} if state is None else state
+    if state['accepted'] is None:
+        state['sent'] = True
+        state['accepted'] = await client.rpc('kanban.run', _timeout=admission_answer_budget(), **dict(params, db=db))
+        print(f"Session: {state['accepted']['session_id']}", file=sys.stderr)
+    accepted = state['accepted']
     sid, receipt = accepted['session_id'], accepted['receipt']
-    print(f'Session: {sid}', file=sys.stderr)
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(.2)
         receipt = await client.rpc('prompt.receipt', session_id=sid, admission_id=receipt['admission_id'])

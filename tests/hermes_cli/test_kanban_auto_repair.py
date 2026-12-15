@@ -547,6 +547,9 @@ def _no_needs_input(conn, *ids):
 @pytest.fixture
 def _advisory_budget(monkeypatch):
     monkeypatch.setattr(kb, "objective_attempt_budget_enforced", lambda: False)
+    # These tests drive the governed repair lane, which since Christopher 2026-12-15 is
+    # reached only by money/security work; the reopen-once rule is covered below.
+    monkeypatch.setattr(kb, "_reopen_failed_subject_in_place", lambda *a, **k: False)
 
 
 def _subject_failed_twice(conn):
@@ -704,6 +707,26 @@ class TestNoRepairAgainstTerminalSubject:
             assert kb.task_relations(
                 conn, tid, relation=kb.RELATION_REPAIRS, direction="to",
             ) == []
+
+    def test_terminal_subject_refusal_is_recorded_once_per_distinct_payload(self, kanban_home):
+        """t_c74fb1e5: a caller that re-offers the same terminal subject every
+        tick must not write one suppressor event per tick (7,387 in 60 days)."""
+        with kb.connect_closing() as conn:
+            tid = _running_task(conn)
+            assert kb.block_task(conn, tid, reason="obsolete", kind="needs_input")
+            ok, reason = kb.reconcile_overtaken_by_events(
+                conn, tid, actor="erika", reason="superseded",
+                evidence="superseded by a later decision",
+            )
+            assert ok, reason
+            for _ in range(5):
+                assert kb._open_auto_repair(
+                    conn, tid, cause="boom", trigger="stall_watchdog",
+                ) is None
+            assert len(_events(conn, tid, "repair_skipped_terminal_subject")) == 1
+            # A different trigger is a distinct refusal and is still recorded.
+            kb._open_auto_repair(conn, tid, cause="boom", trigger="crashed")
+            assert len(_events(conn, tid, "repair_skipped_terminal_subject")) == 2
 
     def test_supersede_auto_repair_also_refuses_terminal_subject(self, kanban_home):
         """Same guard applies via the supersede path (repeated gate-red repair)."""
@@ -897,3 +920,52 @@ class TestFiveAttemptCapIgnoresAdvisoryMode:
             assert sixth is None
             assert len(kb._repair_ids_for_subject(conn, tid)) == 5
             assert len(_events(conn, tid, "repair_deferred_pending_recurrence")) == 1
+
+
+def _all_ids(conn):
+    return {r["id"] for r in conn.execute("SELECT id FROM tasks").fetchall()}
+
+
+class TestFailedCheckReopensSameCardOnce:
+    """Christopher 2026-12-15: a failed check reopens the SAME card once; a second failure on the
+    same subject escalates as one item; money/security work keeps the governed repair card."""
+
+    def test_first_fail_reopens_same_card_history_intact_no_new_card(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            runs_before = conn.execute("SELECT COUNT(*) AS n FROM task_runs WHERE task_id = ?", (tid,)).fetchone()["n"]
+            events_before = {e.id for e in kb.list_events(conn, tid)}
+            ids_before = _all_ids(conn)
+            _run_verifier(conn, tid, _FAIL)
+            task = kb.get_task(conn, tid)
+            assert task.status == "ready"                      # same card id, back to ready
+            assert _open_repair(conn, tid) is None
+            assert len(_events(conn, tid, "verification_failed_reopened")) == 1
+            assert not _events(conn, tid, "repair_started")
+            # prior attempt, evidence and verdict are preserved in the card's own history
+            assert events_before <= {e.id for e in kb.list_events(conn, tid)}
+            assert conn.execute("SELECT COUNT(*) AS n FROM task_runs WHERE task_id = ?", (tid,)).fetchone()["n"] >= runs_before
+            assert any(a.filename == "EXECUTION-EVIDENCE-PACKET.md" for a in kb.list_attachments(conn, tid))
+            assert "Workstation evidence file missing" in " ".join(c.body for c in kb.list_comments(conn, tid))
+            created = _all_ids(conn) - ids_before
+            assert not [t for t in created if kb.get_task(conn, t).created_by == kb.AUTO_REPAIR_CREATED_BY]
+
+    def test_second_fail_escalates_one_item_not_a_repair_card(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            _run_verifier(conn, tid, _FAIL)
+            _repair_and_hand_off(conn, tid)
+            _run_verifier(conn, tid, _FAIL)
+            task = kb.get_task(conn, tid)
+            assert task.status == "blocked"
+            assert len(_events(conn, tid, "verification_failed_reopened")) == 1
+            assert len(_events(conn, tid, "verification_failed_escalated")) == 1
+            assert _open_repair(conn, tid) is None
+            assert not _events(conn, tid, "repair_started")
+
+    def test_money_or_security_subject_keeps_governed_repair_card(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn, title="Fix Stripe refund payment flow")
+            _run_verifier(conn, tid, _FAIL)
+            assert not _events(conn, tid, "verification_failed_reopened")
+            assert _open_repair(conn, tid) is not None

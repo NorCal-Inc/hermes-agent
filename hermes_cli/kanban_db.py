@@ -40,6 +40,7 @@ import tempfile
 import threading
 from dataclasses import field
 from typing import Mapping
+from hermes_cli import launch_board_gate
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 _log = logging.getLogger(__name__)
 
@@ -255,6 +256,10 @@ _GAUNTLET_STALE_NONPROGRESS_EVENT_KINDS = (
     "INDEPENDENT_VERIFICATION_UNROUTABLE",
     "observation_timer_closed",
     "supervisory_alarm_delivery_failed",
+    # Declining to repair a terminally disposed subject changes nothing; counted
+    # as progress it opened a new stall episode and re-alerted every few minutes
+    # (t_01dff3e5, 2026-12-03).
+    "repair_skipped_terminal_subject",
 )
 ORPHAN_VERIFIER_RESULT_EVENT = "ORPHAN_VERIFIER_RESULT"
 NO_LIFECYCLE_PROGRESS_EVENT = "NO_LIFECYCLE_PROGRESS"
@@ -5026,11 +5031,52 @@ def auto_repair_gate(conn: sqlite3.Connection, subject_id: str) -> tuple:
             f"{repair_id}: the recorded change is the same as previous repair "
             f"{prev[0]}; take a different approach"
         )
+    board = _launch_board_problem(conn, subject_id, repair_id, rec["change"])
+    if board:
+        return False, f"{repair_id}: {board}"
     return True, (
         f"{repair_id}: root cause, change and check recorded. {subject_id} "
         "now reruns and must pass its own check and independent "
         "verification; a further failure opens the next repair."
     )
+
+
+def _launch_board_problem(
+    conn: sqlite3.Connection, subject_id: str, repair_id: str, change: str,
+) -> Optional[str]:
+    """Lesson #1827: see ``hermes_cli.launch_board_gate``."""
+    row = conn.execute(
+        "SELECT title FROM tasks WHERE id = ?", (subject_id,),
+    ).fetchone()
+    for ev in conn.execute(
+        "SELECT payload, created_at FROM task_events WHERE task_id = ? AND "
+        "kind = 'repair_started' ORDER BY id DESC", (subject_id,),
+    ).fetchall():
+        started = json.loads(ev["payload"] or "{}")
+        if started.get("repair_id") != repair_id:
+            continue
+        baseline = started.get("launch_board")
+        if not baseline:
+            seeded = _latest_event_payload(
+                conn, subject_id, "launch_board_baseline",
+            ) or {}
+            if seeded.get("repair_id") == repair_id:
+                baseline = seeded.get("launch_board")
+        found = launch_board_gate.problem(
+            row["title"], change, baseline, ev["created_at"],
+        )
+        if found and not baseline:
+            # Repairs opened without a snapshot get one at the first refusal,
+            # so they can still prove movement instead of staying red.
+            snap = launch_board_gate.snapshot(row["title"])
+            if snap:
+                with write_txn(conn):
+                    _append_event(
+                        conn, subject_id, "launch_board_baseline",
+                        {"repair_id": repair_id, "launch_board": snap},
+                    )
+        return found
+    return None
 
 
 def _last_repair_brought_new_change(
@@ -5372,7 +5418,10 @@ def _open_auto_repair(
         # decision already landed as the terminal disposition itself.
         # Root-caused 2026-10-23 (t_ae87c65e) from t_0adeb90a/t_68332405,
         # three nested zombie repair cards against an archived t_1ee44487.
-        _append_event(
+        # One record per distinct refusal, not one per caller tick: the stall
+        # router re-offered the same dead-stopped subject every 5 minutes and
+        # wrote 7,387 identical events on 25 cards in 60 days (t_c74fb1e5).
+        _emit_unless_last_identical(
             conn, subject_id, "repair_skipped_terminal_subject",
             {
                 "terminal_disposition": row["terminal_disposition"],
@@ -5529,6 +5578,7 @@ def _open_auto_repair(
                 "fingerprint": fingerprint,
                 "same_error_as_previous": same_error,
                 "matched_lessons": [int(m["id"]) for m in past_rules],
+                "launch_board": launch_board_gate.snapshot(row["title"]),
             },
         )
     return repair_id
@@ -5663,6 +5713,57 @@ def supersede_auto_repair(
         )
     archive_task(conn, repair_id)
     return new_id
+
+
+REOPEN_IN_PLACE_ATTEMPT_CAP = 1
+
+# Money and security work keeps its separate governed repair card (Christopher 2026-12-15).
+_MONEY_SECURITY_RE = re.compile(
+    r"\b(payments?|invoices?|billing|payroll|refunds?|stripe|chargebacks?|paypal|bank(?:ing)?|wire transfer|"
+    r"financ\w*|money|tax(?:es)?|ledger|security|vulnerabilit\w*|cve-\d+|firewall|rotat(?:e|ion)|"
+    r"api[ _-]?keys?|oauth|1password|permissions?)\b", re.IGNORECASE)
+
+
+def _is_money_or_security(conn: sqlite3.Connection, task_id: str) -> bool:
+    row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return bool(row) and bool(_MONEY_SECURITY_RE.search(f"{row['title'] or ''}\n{row['body'] or ''}"))
+
+
+def _reopen_failed_subject_in_place(conn: sqlite3.Connection, task_id: str, findings: str) -> bool:
+    """Failed verification: send the SAME card back with the findings, once.
+
+    The prior attempt, its evidence and the verdict stay in the card's own events/comments/runs.
+    First failure: reopen. Second failure on the same subject: one escalation item for Christopher
+    (this card, blocked ``needs_input``), never a repair card. Returns False (caller falls back to
+    the governed repair lane) for money/security work or a card not in review.
+    """
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None or row["status"] != "review" or _is_money_or_security(conn, task_id):
+        return False
+    fails = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_events WHERE task_id = ? AND kind = 'verification_failed_reopened'",
+        (task_id,),
+    ).fetchone()["n"]
+    escalate = fails >= REOPEN_IN_PLACE_ATTEMPT_CAP
+    add_comment(
+        conn, task_id, "verifier",
+        ("Independent verification FAILED a second time on this same subject. Escalated to Christopher "
+         "as this single item; no repair card was opened.\n\n" if escalate else
+         "Independent verification FAILED. Fix these findings on this same card, then request review "
+         f"again (reopen {fails + 1} of {REOPEN_IN_PLACE_ATTEMPT_CAP}):\n\n") + findings[:4000],
+    )
+    if not reopen_review_task(conn, task_id):
+        return False
+    if not escalate:
+        with write_txn(conn):
+            _append_event(conn, task_id, "verification_failed_reopened", {"attempt": fails + 1})
+        return True
+    with write_txn(conn):
+        _append_event(conn, task_id, "verification_failed_escalated", {"attempt": fails + 1})
+    block_task(conn, task_id, kind="needs_input", reason=(
+        "Question for Christopher: verification failed twice on this subject. Findings are in this "
+        "card's comments; decide whether to change the approach, accept, or cancel."))
+    return True
 
 
 def _start_verifier_fail_repair(
@@ -9243,6 +9344,12 @@ def claim_task(
         if repeated_error_ceiling_reached(conn, task_id)[0]:
             _block_repeated_error(conn, task_id)
             return None
+        if unchanged_requeue_refused(conn, task_id):
+            _append_event(conn, task_id, "execution_refused",
+                          {"reason": "unchanged_requeue_after_blocker",
+                           "detail": "reconcile-overtaken or capture baseline first",
+                           "source": "claim_task"})
+            return None
         loop_ok, loop_reason = validation_loop_entry_valid(conn, task_id)
         if not loop_ok:
             _append_event(conn, task_id, "execution_refused",
@@ -9526,7 +9633,8 @@ def defer_rate_limited_task(
     release the claim back to its source phase, and stamp the quota reason so
     the respawn guard can cool the task down instead of burning retries.
     """
-    text = (reason or "provider capacity exhausted").strip()[:500]
+    # Not cut: the reason quotes the provider's whole limit message (t_ed42f176).
+    text = (reason or "provider capacity exhausted").strip()
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, current_run_id FROM tasks WHERE id = ?",
@@ -11775,6 +11883,7 @@ def _ensure_independent_verifier_child(
                 f"Finish with `VERDICT: PASS`, `VERDICT: FAIL` or `VERDICT: BLOCKER` "
                 f"on its own anchored line; the verdict is returned automatically."
                 f"{regression_brief}"
+                f"{launch_board_gate.verifier_brief(subject_row['title'] if subject_row else None)}"
             ),
             # Created directly on the chosen lane (see function docstring):
             # NOT the assignee="atlas" shorthand, which _normalize_shorthand_lane
@@ -11903,7 +12012,7 @@ def swap_verifier_lane_once(
         ).rowcount:
             _append_event(
                 conn, verifier_task_id, "verifier_lane_swapped",
-                {"from_lane": from_lane, "to_lane": to_lane, "reason": reason[:500]},
+                {"from_lane": from_lane, "to_lane": to_lane, "reason": reason},
             )
     new_child = _ensure_independent_verifier_child(
         conn, subjects[0], implementer=implementer, preferred_lane=to_lane,
@@ -11916,7 +12025,7 @@ def swap_verifier_lane_once(
                 "from_lane": from_lane,
                 "to_lane": to_lane,
                 "new_verifier": new_child,
-                "reason": reason[:500],
+                "reason": reason,
             },
         )
     return new_child
@@ -12135,6 +12244,13 @@ def _parse_verifier_verdict(*texts: Optional[str]) -> Optional[str]:
             continue
         for match in _VERIFIER_VERDICT_RE.finditer(str(text)):
             found.add(match.group(1).upper())
+    # Lesson #1972: the card body allows BLOCKER while the Codex lane prompt
+    # only allows ATLAS PASS/FAIL, so a verifier that ends "VERDICT: BLOCKER"
+    # + "ATLAS_VERDICT: FAIL" is not contradictory — both are non-PASS. Treat
+    # {BLOCKER, FAIL} as BLOCKER (never blesses, needs governance) instead of
+    # "unreadable". PASS mixed with anything stays ambiguous (fail closed).
+    if found == {VERIFIER_VERDICT_BLOCKER, VERIFIER_VERDICT_FAIL}:
+        return VERIFIER_VERDICT_BLOCKER
     if len(found) != 1:
         return None
     return found.pop()
@@ -12348,12 +12464,34 @@ def _return_verifier_verdict_to_subjects(
                 f"written; this task stays in verification and needs a "
                 f"governance decision."
             )
+            if verdict == VERIFIER_VERDICT_BLOCKER:
+                # Lesson #1972: a BLOCKER on a no-change proof with no baseline
+                # snapshot must not be requeued unchanged. If the subject goal
+                # is already met live, close subject and repair with
+                # `hermes kanban reconcile-overtaken`; otherwise capture a
+                # baseline before the next run.
+                note += (
+                    " Do not requeue this unchanged: if the goal is already met "
+                    "live, close subject and repair with `hermes kanban "
+                    "reconcile-overtaken` (state the limit); otherwise capture "
+                    "a baseline snapshot before the next run."
+                )
             with write_txn(conn):
                 _append_event(
                     conn, subject_id, kind,
                     {
                         "verifier_task": verifier_task_id,
                         "verdict": verdict,
+                        # Lesson #1972: machine-readable so a later requeue
+                        # can be refused/audited, not just advised in prose.
+                        "requeue_unchanged_forbidden": (
+                            verdict == VERIFIER_VERDICT_BLOCKER
+                        ),
+                        "resolution": (
+                            "reconcile-overtaken or capture baseline"
+                            if verdict == VERIFIER_VERDICT_BLOCKER
+                            else None
+                        ),
                     },
                 )
                 add_comment(conn, subject_id, "verifier-return-path", note)
@@ -16236,6 +16374,12 @@ def record_verification(
                 )[:2000]
             except (TypeError, ValueError):
                 pass
+        # Christopher 2026-12-15 (overrides the 2026-11-26 rule above): a failed
+        # check reopens the SAME card for the implementer with the findings as a
+        # comment; no new repair card. Bounded by the five-attempt cap, after which
+        # (and for repair cards themselves) the repair-lane path below still applies.
+        if _reopen_failed_subject_in_place(conn, task_id, _findings):
+            return True, VERIFICATION_FAILED
         _start_verifier_fail_repair(conn, task_id, _findings)
         return True, VERIFICATION_FAILED
 
@@ -17642,11 +17786,121 @@ def _resolve_task_approval_one(
     return unblock_task(conn, task_id)
 
 
+_UNCHANGED_REQUEUE_CLEARING_EVENTS = ("repair_recorded", "loop_repair_recorded")
+
+
+def _latest_blocker_event(conn: sqlite3.Connection, task_id: str):
+    return conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = "
+        "'verification_blocker_returned' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+
+
+def capture_baseline(conn: sqlite3.Connection, task_id: str) -> int:
+    """Lesson #1972: snapshot the task state before a read-only rerun and record
+    it as ``baseline_captured`` bound to the newest BLOCKER event.  The guard
+    only accepts a baseline carrying this snapshot (an empty payload is ignored)."""
+    with write_txn(conn):
+        blocker = _latest_blocker_event(conn, task_id)
+        last = conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM task_events WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()["m"]
+        snapshot = {
+            "task_status": _task_status(conn, task_id),
+            "last_event_id": int(last),
+            "captured_at": int(time.time()),
+        }
+        _append_event(conn, task_id, "baseline_captured", {
+            "blocker_event_id": blocker["id"] if blocker is not None else None,
+            "snapshot": snapshot,
+        })
+        return int(last)
+
+
+def _baseline_valid(payload, blocker_id: int, conn=None, task_id=None,
+                    baseline_event_id=None) -> bool:
+    """A baseline counts only if bound to the blocker event AND its snapshot
+    matches recorded state: ``captured_at`` present, ``last_event_id`` equal to
+    the newest task event before the baseline event itself (what capture_baseline
+    records), and ``task_status`` equal to the live status when nothing but
+    baselines has happened since."""
+    if not isinstance(payload, dict) or payload.get("blocker_event_id") != blocker_id:
+        return False
+    snap = payload.get("snapshot")
+    if not (isinstance(snap, dict) and snap.get("task_status") in VALID_STATUSES
+            and isinstance(snap.get("last_event_id"), int)
+            and isinstance(snap.get("captured_at"), int)
+            and snap["last_event_id"] >= blocker_id):
+        return False
+    if conn is None or task_id is None:
+        return True
+    if baseline_event_id is not None:
+        prev = conn.execute(
+            "SELECT MAX(id) AS m FROM task_events WHERE task_id = ? AND id < ?",
+            (task_id, baseline_event_id),
+        ).fetchone()["m"]
+        if prev != snap["last_event_id"]:
+            return False
+        later = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
+            "AND kind != 'baseline_captured' LIMIT 1",
+            (task_id, baseline_event_id),
+        ).fetchone()
+        if later is None and _task_status(conn, task_id) != snap["task_status"]:
+            return False
+        return True
+    return conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND id = ?",
+        (task_id, snap["last_event_id"]),
+    ).fetchone() is not None
+
+
+def unchanged_requeue_refused(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Lesson #1972: True when the newest BLOCKER return flagged
+    ``requeue_unchanged_forbidden`` and no repair event or *valid* baseline
+    snapshot (bound to that blocker) followed it."""
+    row = _latest_blocker_event(conn, task_id)
+    if row is None:
+        return False
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except ValueError:
+        return False
+    if not (isinstance(payload, dict) and payload.get("requeue_unchanged_forbidden")):
+        return False
+    marks = ",".join("?" for _ in _UNCHANGED_REQUEUE_CLEARING_EVENTS)
+    if conn.execute(
+        f"SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
+        f"AND kind IN ({marks}) LIMIT 1",
+        (task_id, row["id"], *_UNCHANGED_REQUEUE_CLEARING_EVENTS),
+    ).fetchone():
+        return False
+    for b in conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND id > ? "
+        "AND kind = 'baseline_captured'", (task_id, row["id"]),
+    ).fetchall():
+        try:
+            bp = json.loads(b["payload"] or "{}")
+        except ValueError:
+            continue
+        if _baseline_valid(bp, row["id"], conn, task_id, b["id"]):
+            return False
+    return True
+
+
 def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
     with write_txn(conn):
+        if unchanged_requeue_refused(conn, task_id):
+            _append_event(conn, task_id, "execution_refused",
+                          {"reason": "unchanged_requeue_after_blocker",
+                           "detail": "reconcile-overtaken or capture baseline first",
+                           "source": "unblock_task"})
+            return False
         loop_ok, loop_reason = validation_loop_entry_valid(conn, task_id)
         if not loop_ok:
             _append_event(conn, task_id, "execution_refused",
@@ -19240,7 +19494,7 @@ def build_worker_context(
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import (
         _CTX_MAX_COMMENT_BYTES, _ctx_attachments, _ctx_cap, _ctx_comments, _ctx_header,
-        _ctx_parent_results, _ctx_prior_attempts, _ctx_role_history, _ctx_stamp,
+        _ctx_parent_results, _ctx_prior_attempts, _ctx_protocol_preamble, _ctx_role_history, _ctx_stamp,
     )
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
@@ -19257,6 +19511,9 @@ def build_worker_context(
     else:
         lines.extend(header_lines[:body_idx])
         body_section = header_lines[body_idx:]
+    # Isolated executors make no kanban calls (their wrapper records the outcome).
+    if not isolated:
+        _ctx_protocol_preamble(lines, conn, task_id)
 
     # Current operator directives outrank task history. Christopher may correct
     # or narrow a task after a failed/blocked attempt; rendering that correction
