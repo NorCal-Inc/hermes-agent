@@ -326,6 +326,34 @@ def _gui_surface_toolsets(platform: str) -> set[str]:
     return set(CLIENT_SURFACE_TOOLSETS) if platform == "desktop" else {"project"}
 
 
+def _norcal_thin_executive_desktop_toolsets(session_platform: str) -> list[str] | None:
+    """Fork (NorCal): interactive Desktop/TUI chat sessions of the configured orchestrator
+    profile carry the same delegation-only ``executive`` toolset the gateway thin-executive
+    ceiling installs (kanban_create/kanban_show/kanban_comment/kanban_link/search_files/
+    read_file; terminal, execute_code, file mutation and web/browser research excluded).
+
+    Christopher 2026-12-15 (SMS reply Y2320): limit Erika in BOTH Desktop and gateway chat
+    to delegate-only tools; she cards the work to workers and reports back. Kanban worker
+    processes never build agents here and cron uses its own path; the HERMES_KANBAN_TASK
+    guard keeps any worker-bound build out of this branch. An explicit HERMES_TUI_TOOLSETS
+    operator pin still wins (checked by the caller before this helper is consulted).
+    """
+    import os
+
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return None
+    try:
+        from gateway.session_execution import _norcal_configured_executive_profile
+        from hermes_cli.profiles import current_profile_name
+        configured = _norcal_configured_executive_profile()
+        active = str(current_profile_name() or "default").strip().lower()
+        if active != configured:
+            return None
+        return sorted(_with_session_toolsets(["executive"], session_platform))
+    except Exception:
+        return None
+
+
 def _with_session_toolsets(selection, platform: str) -> list[str]:
     """*selection* plus the client surface's toolsets the session carries whatever its config says.
 
@@ -397,6 +425,9 @@ def _load_enabled_toolsets(platform: str | None = None) -> list[str] | None:
     explicit = [item.strip() for item in os.environ.get("HERMES_TUI_TOOLSETS", "").split(",") if item.strip()]
     fallback_notice = None
     if not explicit:
+        thin_executive = _norcal_thin_executive_desktop_toolsets(session_platform)
+        if thin_executive is not None:
+            return thin_executive
         with contextlib.suppress(Exception):
             from agent.coding_context import coding_selection
             selection = coding_selection(platform=session_platform)

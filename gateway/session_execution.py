@@ -46,13 +46,26 @@ def _norcal_configured_executive_profile() -> str:
     does for kanban operator-authority checks, keeps both checks pointed at one source of
     truth instead of a second hardcoded guess.
     """
+    root_cfg_value = ""
     try:
         from hermes_cli.config import load_config_readonly
         cfg = load_config_readonly()
+        root_cfg_value = cfg_get(cfg, "kanban", "orchestrator_profile", default="") or ""
     except Exception:
-        return "default"
-    raw = cfg_get(cfg, "kanban", "orchestrator_profile", default="") or ""
-    normalized = str(raw).strip().lower()
+        root_cfg_value = ""
+    if not root_cfg_value:
+        # Profile-scoped configs do NOT inherit the host root's ``kanban.*`` settings
+        # (the erika profile has no kanban.orchestrator_profile of its own), so a
+        # profile-scoped turn would otherwise read "" and silently fall back to
+        # "default". Fall back to the host root config where the setting lives.
+        try:
+            from hermes_constants import get_default_hermes_root
+            from hermes_cli.config import read_user_config_raw
+            host_cfg = read_user_config_raw(get_default_hermes_root() / "config.yaml")
+            root_cfg_value = cfg_get(host_cfg, "kanban", "orchestrator_profile", default="") or ""
+        except Exception:
+            root_cfg_value = ""
+    normalized = str(root_cfg_value).strip().lower()
     return normalized or "default"
 
 
