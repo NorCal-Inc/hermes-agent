@@ -7113,7 +7113,23 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
     return task_graph_contexts(conn, [task_id])[task_id]
 
 
-def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) -> int:
+def add_comment(
+    conn: sqlite3.Connection,
+    task_id: str,
+    author: str,
+    body: str,
+    *,
+    recorded_acceptance_closeout: bool = False,
+) -> int:
+    """Append a comment to a task thread.
+
+    ``recorded_acceptance_closeout=True`` is for human-facing comment surfaces
+    (CLI / dashboard / tool) only: an explicit human acceptance directive from
+    an authoritative human author closes the card in the same pass.  Internal
+    automation callers (verifier FAIL/rework notes, recovery lane, verifier
+    return path) keep the default False so their text — including quoted
+    implementer prose — can never trigger an acceptance closeout.
+    """
     if not body or not body.strip():
         raise ValueError("comment body is required")
     if not author or not author.strip():
@@ -7133,11 +7149,17 @@ def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) 
         _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
     # Same-pass accepted closeout: an explicit human acceptance recorded as a
     # comment closes the card immediately instead of waiting for another worker
-    # run.  Only when the comment write is durably committed on this connection
-    # (nested callers leave it to the outer commit / dispatcher replay sweep).
-    if comment_id and not getattr(conn, "in_transaction", False):
+    # run.  Only when the write is durably committed on this connection
+    # (nested callers leave it to the outer commit / dispatcher replay sweep)
+    # AND the author is an authoritative human outside any governed run
+    # (mirrors owner_resolve's gates).
+    if (
+        recorded_acceptance_closeout
+        and comment_id
+        and not getattr(conn, "in_transaction", False)
+    ):
         found = _human_acceptance_evidence(comment_text)
-        if found is not None:
+        if found is not None and _acceptance_authority_refusal(conn, author_text) is None:
             with contextlib.suppress(Exception):
                 _apply_recorded_acceptance(
                     conn, task_id,
@@ -7673,15 +7695,81 @@ def _human_acceptance_evidence(body: Optional[str]) -> Optional[dict]:
     return {"evidence": text[:4000]}
 
 
+# Identities that are internal automation/transports, never the human owner.
+# Mirrors :func:`owner_resolve`'s ``_automation_identity`` gate and adds the
+# internal comment authors used across Kanban.
+_NON_HUMAN_ACCEPTANCE_AUTHORS = frozenset({
+    "default", "system", "unknown", "dashboard", "dispatcher",
+    "kanban-dispatcher", "worker", "agent", "user", "operator",
+    "verifier", "verifier-return-path", "verifier-respawn-guard",
+    "recovery-lane", "orphan-verifier-watchdog", "hermes-system",
+    "claude", "codex", "erika", "atlas", "stale-supervision",
+    "stale_supervision", "system-health-controller",
+})
+
+
+def _acceptance_authority_refusal(
+    conn: sqlite3.Connection,
+    author: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    check_context: bool = True,
+) -> Optional[str]:
+    """Why ``author`` may NOT record an acceptance closeout, or ``None``.
+
+    A recorded human acceptance is final authority (archives the card with the
+    irreversible ``owner_resolved`` disposition), so the same gates as
+    :func:`owner_resolve` apply: automation identities (``_automation_identity``:
+    default/atlas/system/lanes/profile dirs), internal Kanban authors
+    (verifier, verifier-return-path, recovery lanes, dashboard, ...), and any
+    governed run context (worker env markers or a live execution ancestor).
+
+    ``check_context=False`` is for reading a durable record back (dispatcher
+    sweep, replay): the author identity gate still applies, but the reader's
+    own environment is not the writer's.
+    """
+    who = (author or "").strip()
+    if not who:
+        return "acceptance author is required"
+    lowered = who.lower()
+    if _automation_identity(who):
+        return f"{who!r} is an automation identity, not the owner"
+    if (
+        lowered in _NON_HUMAN_ACCEPTANCE_AUTHORS
+        or lowered.endswith(
+            ("-lane", "-bot", "-worker", "-verifier", "-watchdog", "-return-path")
+        )
+        or "verifier" in lowered
+    ):
+        return f"{who!r} is an internal automation author, not the owner"
+    if check_context:
+        environ = os.environ if env is None else env
+        context = _governed_grant_context(conn, environ)
+        if context is not None:
+            return f"automation cannot record an acceptance closeout: {context}"
+    return None
+
+
 def _recorded_human_acceptance(
     conn: sqlite3.Connection, task_id: str
 ) -> Optional[dict]:
-    """Find a durable recorded acceptance on ``task_id``, if any.
+    """Find a durable AUTHORITATIVE human acceptance on ``task_id``, if any.
 
     Fail-closed: never infers acceptance from status, counters or a bare
-    mention of the word.  A recorded acceptance event needs ``accepted`` truthy
-    and non-empty evidence; a comment needs the explicit directive shape plus
-    substantive evidence (see :func:`_human_acceptance_evidence`).
+    mention of the word, and never treats automation/verifier/implementer text
+    as the owner's words.  Two authoritative shapes are recognised:
+
+    * an ``acceptance_recorded`` event whose payload carries truthy
+      ``accepted``, evidence, the human-interactive authority marker, and a
+      human ``accepted_by`` — the event is only written by the
+      authority-checked closeout path;
+    * a comment written by an authoritative human author (identity gate, no
+      automation/internal identity) whose body has the explicit acceptance
+      directive shape plus substantive evidence.
+
+    Verifier notes, rework comments, lane comments and worker-relayed prose
+    are ignored even when they quote implementer-supplied ``ACCEPTANCE: ACCEPT``
+    text, because their author fails the identity gate.
     """
     row = conn.execute(
         "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? "
@@ -7690,9 +7778,17 @@ def _recorded_human_acceptance(
     ).fetchone()
     if row is not None:
         payload = _json_dict(_row_get(row, "payload"))
-        if payload.get("accepted") and str(payload.get("evidence") or "").strip():
+        accepted_by = str(payload.get("accepted_by") or "").strip()
+        if (
+            payload.get("accepted") is True
+            and str(payload.get("evidence") or "").strip()
+            and payload.get("authority") == ACTOR_KIND_HUMAN_INTERACTIVE
+            and _acceptance_authority_refusal(
+                conn, accepted_by, check_context=False,
+            ) is None
+        ):
             return {
-                "accepted_by": str(payload.get("accepted_by") or "recorded"),
+                "accepted_by": accepted_by,
                 "evidence": str(payload.get("evidence") or "")[:4000],
                 "comment_id": payload.get("comment_id"),
                 "source": str(payload.get("source") or "recorded_event"),
@@ -7701,10 +7797,13 @@ def _recorded_human_acceptance(
         "SELECT id, author, body FROM task_comments WHERE task_id = ? ORDER BY id DESC",
         (task_id,),
     ).fetchall():
+        author = str(comment["author"] or "")
+        if _acceptance_authority_refusal(conn, author, check_context=False) is not None:
+            continue
         found = _human_acceptance_evidence(comment["body"])
         if found is not None:
             return {
-                "accepted_by": str(comment["author"] or "recorded"),
+                "accepted_by": author.strip(),
                 "evidence": found["evidence"],
                 "comment_id": int(comment["id"]),
                 "source": "recorded_comment",
@@ -7729,6 +7828,9 @@ def _apply_recorded_acceptance(
     acc = acceptance if acceptance is not None else _recorded_human_acceptance(conn, task_id)
     if acc is None:
         return False
+    who = str(acc.get("accepted_by") or "").strip()[:200]
+    if _acceptance_authority_refusal(conn, who, check_context=False) is not None:
+        return False
     evidence = str(acc.get("evidence") or "").strip()
     if not evidence:
         return False
@@ -7747,13 +7849,13 @@ def _apply_recorded_acceptance(
         return False
     if _claim_is_live(row):
         return False
-    who = str(acc.get("accepted_by") or "recorded").strip()[:200] or "recorded"
     comment_id = acc.get("comment_id")
     now = int(time.time())
     disposition_reason = f"Accepted closeout by {who}: {evidence}"[:4000]
     payload = {
         "accepted": True,
         "accepted_by": who,
+        "authority": ACTOR_KIND_HUMAN_INTERACTIVE,
         "evidence": evidence[:4000],
         "prior_status": prior_status,
         "disposition": DISPOSITION_OWNER_RESOLVED,
@@ -7761,10 +7863,9 @@ def _apply_recorded_acceptance(
         "source": acc.get("source") or "recorded_acceptance",
     }
     with write_txn(conn):
-        run_id = _end_run(
-            conn, task_id, outcome="reclaimed", status="reclaimed",
-            summary="task closed on recorded human acceptance",
-        )
+        # Close first (compare-and-swap on the observed state) so a lost race
+        # mutates nothing — no orphan ``_end_run`` side effect on a card that
+        # did not actually close.
         cur = conn.execute(
             """
             UPDATE tasks
@@ -7786,6 +7887,10 @@ def _apply_recorded_acceptance(
         )
         if cur.rowcount != 1:
             return False
+        run_id = _end_run(
+            conn, task_id, outcome="reclaimed", status="reclaimed",
+            summary="task closed on recorded human acceptance",
+        )
         if comment_id is None:
             conn.execute(
                 "INSERT INTO task_comments (task_id, author, body, created_at) "
@@ -14607,7 +14712,7 @@ def complete_task(
                     },
                     run_id=review_run_id,
                 )
-        verified_guard = 1 if require_verified else 0
+        verified_guard = 1 if (require_verified or verified_finalize) else 0
         status_list_sql = ", ".join(
             f"'{s}'" for s in (
                 ("running", "ready", "blocked", "review", "triage", "todo")
