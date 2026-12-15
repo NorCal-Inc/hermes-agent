@@ -4,6 +4,7 @@ from __future__ import annotations
 import builtins
 from functools import lru_cache, wraps
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -48,6 +49,53 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+
+def _production_config_probe_paths() -> frozenset[str]:
+    """Literal real paths declared in the tracked ``health-controller.json`` (plus
+    VaultSyncRecovery's hardcoded denylist literals, which mirror two of that config's own
+    ``watched_repositories`` entries) that production safety checks — ``VaultSyncRecovery``,
+    ``MergedWorktreeRemoval``, and any future recovery class following the same contract —
+    ``realpath()`` on *every* ``validate_spec``/``check`` call, under the real HOME (via
+    ``os.path.expanduser``, not the patched ``Path.home()``), so the identity check can never be
+    fooled by a fixture's fake home (t_a9cca23d). That is deliberate production behaviour, not a
+    test leak: it is a read-only ("is this ever a symlink into a forbidden/main-checkout path?")
+    check that returns no information beyond identity, never file content, so it is exempted the
+    same way the interpreter's own installation and PATH entries are above — sourced from the repo
+    config itself rather than enumerated by hand, so a new config-declared path needs no guard
+    change here. Computed at import time, before ``install()`` patches anything, so this uses the
+    real (unwrapped) ``os`` functions — no recursion into the guard itself. Any other access
+    (writes, or reads of anything else under the real home) remains refused.
+    """
+    literal_paths: set[str] = {"~/.hermes/hermes-agent-next", "~/.hermes/doctrine"}
+
+    def collect(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("path", "repository") and isinstance(value, str) and value:
+                    literal_paths.add(value)
+                elif key in ("path_prefixes", "acknowledged") and isinstance(value, list):
+                    literal_paths.update(v for v in value if isinstance(v, str) and v)
+                collect(value)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    try:
+        controller_json = Path(__file__).resolve().parent.parent / "norcal" / "health" / "health-controller.json"
+        collect(json.loads(controller_json.read_text(encoding="utf-8")))
+    except Exception:
+        pass    # the hardcoded literals above still apply even if the config can't be read
+
+    resolved: set[str] = set()
+    for literal in literal_paths:
+        try:
+            resolved.add(_normcase(os.path.realpath(os.path.expanduser(literal))))
+        except Exception:
+            continue
+    return frozenset(resolved)
+
+
+_PRODUCTION_FORBIDDEN_REPO_PROBE_PATHS = _production_config_probe_paths()
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -103,6 +151,12 @@ class HomeIOGuard:
             # Resolving the root itself (get_default_hermes_root's relative_to
             # probe) reads no state; only its contents are guarded.
             if metadata and absolute in roots:
+                return
+            # A production safety check's own realpath() of a repo-config-declared path (see
+            # _PRODUCTION_FORBIDDEN_REPO_PROBE_PATHS above) — read-only identity check, never file
+            # content. realpath() walks every ancestor of the target via readlink, so an ancestor
+            # of (or the path itself) one of those literals must pass too, not just an exact match.
+            if metadata and any(_contains(absolute, target) for target in _PRODUCTION_FORBIDDEN_REPO_PROBE_PATHS):
                 return
             # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``, and command resolution
             # realpath()s the entry itself (is it a Hermes-managed bin dir?), which lstats each of
