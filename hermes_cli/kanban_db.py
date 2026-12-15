@@ -4928,11 +4928,14 @@ def _activate_repair_lessons(
     return activated
 
 
-def _matching_past_rules(conn: sqlite3.Connection, cause_text: str, limit: int = 3) -> list:
+def _matching_past_rules(
+    conn: sqlite3.Connection, cause_text: str, limit: int = 3,
+    *, tenant: Optional[str] = None,
+) -> list:
     """Unretired rules whose error signature matches this failure. Never raises."""
     try:
         out = []
-        for m in lessons_for_error(conn, cause_text, limit=limit * 3):
+        for m in lessons_for_error(conn, cause_text, limit=limit * 3, tenant=tenant):
             row = conn.execute(
                 "SELECT retired_at FROM task_lessons WHERE id = ?", (int(m["id"]),)
             ).fetchone()
@@ -5423,7 +5426,7 @@ def _open_auto_repair(
     could not be linked (``repair_start_failed`` is recorded).
     """
     row = conn.execute(
-        "SELECT title, assignee, terminal_disposition FROM tasks WHERE id = ?",
+        "SELECT title, assignee, terminal_disposition, tenant FROM tasks WHERE id = ?",
         (subject_id,),
     ).fetchone()
     if row is None:
@@ -5506,7 +5509,7 @@ def _open_auto_repair(
             f"{prev_change[1][:1000]}"
         )
     parts.append(evidence or cause_text)
-    past_rules = _matching_past_rules(conn, cause_text)
+    past_rules = _matching_past_rules(conn, cause_text, tenant=row["tenant"])
     if past_rules:
         parts.append(
             "RULES FROM PAST FIXES OF THIS KIND (follow them, or say in the "
@@ -5543,11 +5546,12 @@ def _open_auto_repair(
             umbrella_id=umbrella_id,
             body=body,
             assignee=(row["assignee"] or "").strip() or "default",
+            tenant=row["tenant"],
             created_by=AUTO_REPAIR_CREATED_BY,
             executor_lane=EXECUTOR_LANE_CLAUDE_RECOVERY,
             recovery_gate_cmd=_auto_repair_gate_cmd(subject_id),
         )
-    except (RecoveryLinkageError, ControlPlaneAdmissionError) as exc:
+    except (RecoveryLinkageError, ControlPlaneAdmissionError, ValueError) as exc:
         # t_e9b417b0 (2026-10-25): an automated repair's title/body inherits
         # the subject's own title verbatim ("Repair: {subject title}"), and a
         # subject whose title merely happens to contain a control-plane
@@ -17885,8 +17889,11 @@ def lessons_for_error(
     sql = "SELECT * FROM task_lessons"
     params: list = []
     if tenant:
-        sql += " WHERE tenant = ? OR scope = ?"
+        sql += " WHERE (tenant = ? OR scope = ?)"
         params += [tenant, LESSON_SCOPE_GLOBAL]
+    else:
+        sql += " WHERE (tenant IS NULL OR scope = ?)"
+        params += [LESSON_SCOPE_GLOBAL]
 
     # Signature match first: exact, no heuristics, and the reason recording
     # the error at fix time is worth doing. Only rows that HAVE a signature can
@@ -17895,7 +17902,7 @@ def lessons_for_error(
     query_sig = " ".join(sorted(terms))
     exact = []
     for row in conn.execute(
-        sql + (" AND " if tenant else " WHERE ") + "error_signature = ?",
+        sql + " AND error_signature = ?",
         tuple(params) + (query_sig,),
     ):
         lesson = _lesson_row_to_dict(row)
@@ -20145,12 +20152,12 @@ def build_worker_context(
         )
         lines.append("")
 
-    _ctx_attachments(lines, list_attachments(conn, task_id))
+    _ctx_attachments(lines, list_attachments(conn, task_id), conn, tenant=task.tenant)
 
     # Prior attempts: when current directives exist, mark the history as
     # evidence only, right under the section header.
     attempt_lines: list[str] = []
-    _ctx_prior_attempts(attempt_lines, conn, task_id, now)
+    _ctx_prior_attempts(attempt_lines, conn, task_id, now, tenant=task.tenant)
     if attempt_lines and operator_directives:
         attempt_lines.insert(
             1,
@@ -20159,7 +20166,7 @@ def build_worker_context(
         )
     lines.extend(attempt_lines)
 
-    _ctx_parent_results(lines, conn, task_id, now)
+    _ctx_parent_results(lines, conn, task_id, now, tenant=task.tenant)
     # Cross-task role history reaches beyond this card; isolated executors
     # must not see it.
     if not isolated:
@@ -20168,8 +20175,10 @@ def build_worker_context(
     # directives and are not repeated here.
     _ctx_comments(
         lines,
+        conn,
         [c for c in all_comments if (c.author or "").strip().casefold() != "christopher"],
         now,
+        tenant=task.tenant,
     )
     return "\n".join(lines).rstrip() + "\n"
 

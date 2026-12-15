@@ -84,6 +84,30 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     )
 
 
+def _tenant_key(tenant: Optional[str]) -> str:
+    """Canonical lane key: NULL and blank both mean the shared lane."""
+    return _kb._normalize_lane(tenant) or ""
+
+
+def _filter_same_tenant(
+    conn: sqlite3.Connection, items: list, tenant: Optional[str],
+) -> list:
+    """Keep only rows whose owning task is in *tenant* (NULL matches NULL)."""
+    wanted = _tenant_key(tenant)
+    cache: dict[str, Optional[str]] = {}
+    out = []
+    for item in items:
+        owner_id = str(getattr(item, "task_id", "") or "")
+        if owner_id not in cache:
+            row = conn.execute(
+                "SELECT tenant FROM tasks WHERE id = ?", (owner_id,),
+            ).fetchone()
+            cache[owner_id] = row["tenant"] if row is not None else None
+        if _tenant_key(cache[owner_id]) == wanted:
+            out.append(item)
+    return out
+
+
 def _ctx_header(lines: list[str], task: Task) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
     lines.append("")
@@ -109,9 +133,13 @@ def _ctx_header(lines: list[str], task: Task) -> None:
         lines.append("")
 
 
-def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
+def _ctx_attachments(
+    lines: list[str], attachments: list[Attachment], conn: sqlite3.Connection,
+    *, tenant: Optional[str],
+) -> None:
     """Absolute on-disk paths so the worker's file tools read them directly
     (remote terminal backends need the attachments dir mounted)."""
+    attachments = _filter_same_tenant(conn, attachments, tenant)
     if not attachments:
         return
     lines.append("## Attachments")
@@ -127,10 +155,16 @@ def _ctx_attachments(lines: list[str], attachments: list[Attachment]) -> None:
     lines.append("")
 
 
-def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
+def _ctx_prior_attempts(
+    lines: list[str], conn: sqlite3.Connection, task_id: str, now: int,
+    *, tenant: Optional[str],
+) -> None:
     """Closed runs on this task (the active run is this worker), newest
     ``_CTX_MAX_PRIOR_ATTEMPTS`` in full, older ones as a one-line marker."""
-    all_prior = [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None]
+    all_prior = _filter_same_tenant(
+        conn, [r for r in _kb.list_runs(conn, task_id) if r.ended_at is not None],
+        tenant,
+    )
     shown, omitted_note = _ctx_tail(all_prior, _CTX_MAX_PRIOR_ATTEMPTS, "attempt")
     if not shown:
         return
@@ -154,17 +188,21 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
         lines.append("")
 
 
-def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
+def _ctx_parent_results(
+    lines: list[str], conn: sqlite3.Connection, task_id: str, now: int,
+    *, tenant: Optional[str],
+) -> None:
     """Done-parent handoffs: newest ``completed`` run's summary+metadata,
     falling back to ``task.result`` for pre-runs-table data. Stamped with a
     relative age so the worker re-verifies stale upstream results."""
     parent_rows = conn.execute(
         "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
     ).fetchall()
+    wanted = _tenant_key(tenant)
     wrote_header = False
     for pid in (r["parent_id"] for r in parent_rows):
         pt = _kb.get_task(conn, pid)
-        if not pt or pt.status != "done":
+        if not pt or pt.status != "done" or _tenant_key(pt.tenant) != wanted:
             continue
         runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
         runs.sort(key=lambda r: r.started_at, reverse=True)
@@ -204,7 +242,9 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
         "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
         "WHERE r.profile = ? AND r.task_id != ? "
         "  AND r.outcome = 'completed' "
-        "ORDER BY r.ended_at DESC LIMIT 5", (task.assignee, task.id),
+        "  AND COALESCE(NULLIF(LOWER(TRIM(t.tenant)), ''), '') = ? "
+        "ORDER BY r.ended_at DESC LIMIT 5",
+        (task.assignee, task.id, _tenant_key(task.tenant)),
     ).fetchall()
     if not role_rows:
         return
@@ -217,11 +257,15 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
-def _ctx_comments(lines: list[str], comments: list[Comment], now: int) -> None:
+def _ctx_comments(
+    lines: list[str], conn: sqlite3.Connection, comments: list[Comment], now: int,
+    *, tenant: Optional[str],
+) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
     "hermes-system" being read as a system directive above an
     attacker-influenceable body (defense-in-depth)."""
+    comments = _filter_same_tenant(conn, comments, tenant)
     shown, omitted_note = _ctx_tail(comments, _CTX_MAX_COMMENTS, "comment")
     if not shown:
         return
