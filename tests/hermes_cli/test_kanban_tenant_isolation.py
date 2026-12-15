@@ -148,7 +148,10 @@ class TestAssignmentDoors:
         handed a tenantless card (the F3a backfill makes tenant=the profile's
         lane the explicit, required spelling)."""
         with kb.connect_closing() as conn:
-            with pytest.raises(ValueError, match="untenanted_task_company_profile"):
+            with pytest.raises(
+                ValueError,
+                match=r"untenanted_task_company_profile.*Required tenant: 'orion'",
+            ):
                 kb.create_task(conn, title="x", assignee="orion_lead")
             assert kb.list_tasks(conn) == []
 

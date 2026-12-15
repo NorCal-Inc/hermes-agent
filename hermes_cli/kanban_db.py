@@ -2609,11 +2609,17 @@ def _assert_assignee_in_lane(
     conflict = tenant_claim_conflict(task_tenant, assignee)
     if conflict is None:
         return
+    required = ""
+    if (
+        conflict["reason"] == "untenanted_task_company_profile"
+        and conflict["profile_company"]
+    ):
+        required = f" Required tenant: {conflict['profile_company']!r}."
     raise ValueError(
         f"{context}: profile {assignee!r} (company lane "
         f"{conflict['profile_company'] or 'untagged'}) may not execute a task "
-        f"in lane {conflict['task_tenant']!r} ({conflict['reason']}). One task, "
-        f"one company; uncertain scope is forbidden. Tag the profile's "
+        f"in lane {conflict['task_tenant']!r} ({conflict['reason']}).{required} "
+        f"One task, one company; uncertain scope is forbidden. Tag the profile's "
         f"company in its profile.yaml, or route the task to a profile in that "
         f"lane or in the shared lane."
     )
