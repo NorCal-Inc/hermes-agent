@@ -5653,6 +5653,7 @@ def _retire_capped_repair(
 
 def supersede_auto_repair(
     conn: sqlite3.Connection, repair_id: str, *, reason: str,
+    allow_manual: bool = False,
 ) -> Optional[str]:
     """Replace an auto-repair card whose gate stayed red with the next one.
 
@@ -5667,7 +5668,9 @@ def supersede_auto_repair(
     row = conn.execute(
         "SELECT created_by FROM tasks WHERE id = ?", (repair_id,),
     ).fetchone()
-    if row is None or row["created_by"] != AUTO_REPAIR_CREATED_BY:
+    if row is None or (
+        row["created_by"] != AUTO_REPAIR_CREATED_BY and not allow_manual
+    ):
         return None
     targets = relation_targets(conn, repair_id, RELATION_REPAIRS)
     if not targets:
@@ -5810,13 +5813,18 @@ def _start_verifier_fail_repair(
     _subj = conn.execute(
         "SELECT created_by FROM tasks WHERE id = ?", (subject_id,),
     ).fetchone()
+    # 2026-12-15 (Christopher): a hand-made repair card (linked to its
+    # subject by a repairs relation) counts too. Checking only created_by
+    # let every hand-made "Repair: X" grow a "Repair: Repair: X" child.
     _roots = (
         relation_targets(conn, subject_id, RELATION_REPAIRS)
-        if _subj is not None and _subj["created_by"] == AUTO_REPAIR_CREATED_BY
+        if _subj is not None
         else []
     )
     if _roots:
-        nxt = supersede_auto_repair(conn, subject_id, reason=finding_text)
+        nxt = supersede_auto_repair(
+            conn, subject_id, reason=finding_text, allow_manual=True,
+        )
         return None if nxt in (None, _roots[0]) else nxt
     evidence = (
         f"Independent verification of {subject_id} failed "
