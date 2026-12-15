@@ -377,6 +377,13 @@ HUMAN_ACCEPTANCE_EVENT = "acceptance_recorded"
 # the next tick.  ``_recorded_human_acceptance`` skips every comment id named
 # by one of these events.
 HUMAN_ACCEPTANCE_REFUSED_EVENT = "acceptance_comment_refused"
+# Positive write-time provenance for acceptance-shaped comments: written in the
+# same transaction as the comment ONLY when the write-side authority gate passes
+# (authoritative human author, outside any governed run, through a human-facing
+# comment surface).  Comment-based acceptance on replay is keyed solely to this
+# event — raw ``task_comments`` inserts (loop-repair, specify, reconcile, any
+# future writer) can never close a card no matter what text/author they carry.
+HUMAN_ACCEPTANCE_AUTHORIZED_EVENT = "acceptance_comment_authorized"
 VALID_TERMINAL_DISPOSITIONS = {
     DISPOSITION_COMPLETED,
     DISPOSITION_OVERTAKEN_BY_EVENTS,
@@ -7179,6 +7186,19 @@ def add_comment(
                     "reason": acceptance_refusal,
                 },
             )
+        elif acceptance_found is not None and acceptance_refusal is None:
+            # Positive provenance: this comment id is an authoritative human
+            # acceptance record.  The replay sweep trusts only ids named here
+            # (never a regex over raw task_comments rows).
+            _append_event(
+                conn, task_id, HUMAN_ACCEPTANCE_AUTHORIZED_EVENT,
+                {
+                    "comment_id": comment_id,
+                    "accepted_by": author_text,
+                    "authority": ACTOR_KIND_HUMAN_INTERACTIVE,
+                    "surface": "human_comment",
+                },
+            )
     # Same-pass accepted closeout: an explicit human acceptance recorded as a
     # comment closes the card immediately instead of waiting for another worker
     # run.  Only when the write is durably committed on this connection
@@ -7795,13 +7815,17 @@ def _recorded_human_acceptance(
       ``accepted``, evidence, the human-interactive authority marker, and a
       human ``accepted_by`` — the event is only written by the
       authority-checked closeout path;
-    * a comment written by an authoritative human author (identity gate, no
-      automation/internal identity) whose body has the explicit acceptance
-      directive shape plus substantive evidence.
+    * an acceptance-shaped comment with POSITIVE write-side provenance: an
+      ``acceptance_comment_authorized`` event naming that comment id, written in
+      the comment's own transaction by the authority-checked human comment
+      surface (identity gate, governed-context gate, surface opt-in).  Raw
+      ``task_comments`` rows — loop-repair, specify, reconcile or any future
+      writer — are never scanned with a regex and can therefore never close a
+      card regardless of body text or caller-supplied author string.
 
     Verifier notes, rework comments, lane comments and worker-relayed prose
     are ignored even when they quote implementer-supplied ``ACCEPTANCE: ACCEPT``
-    text, because their author fails the identity gate.
+    text, because no authorized event names their comment ids.
     """
     row = conn.execute(
         "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? "
@@ -7839,21 +7863,48 @@ def _recorded_human_acceptance(
             isinstance(refused_cid, str) and refused_cid.isdigit()
         ):
             refused_comment_ids.add(int(refused_cid))
-    for comment in conn.execute(
-        "SELECT id, author, body FROM task_comments WHERE task_id = ? ORDER BY id DESC",
-        (task_id,),
+    authorized_comments: list[tuple[int, str]] = []
+    for auth_row in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? "
+        "AND json_valid(payload) ORDER BY id DESC",
+        (task_id, HUMAN_ACCEPTANCE_AUTHORIZED_EVENT),
     ).fetchall():
-        if int(comment["id"]) in refused_comment_ids:
+        auth_payload = _json_dict(_row_get(auth_row, "payload"))
+        if auth_payload.get("authority") != ACTOR_KIND_HUMAN_INTERACTIVE:
             continue
-        author = str(comment["author"] or "")
-        if _acceptance_authority_refusal(conn, author, check_context=False) is not None:
+        auth_cid = auth_payload.get("comment_id")
+        if isinstance(auth_cid, bool):
+            continue
+        if isinstance(auth_cid, int) or (
+            isinstance(auth_cid, str) and auth_cid.isdigit()
+        ):
+            authorized_comments.append((
+                int(auth_cid),
+                str(auth_payload.get("accepted_by") or "").strip(),
+            ))
+    for comment_id, accepted_by in authorized_comments:
+        if comment_id in refused_comment_ids:
+            continue
+        if _acceptance_authority_refusal(
+            conn, accepted_by, check_context=False,
+        ) is not None:
+            continue
+        comment = conn.execute(
+            "SELECT id, author, body FROM task_comments "
+            "WHERE id = ? AND task_id = ?",
+            (comment_id, task_id),
+        ).fetchone()
+        if comment is None:
+            continue
+        author = str(comment["author"] or "").strip()
+        if author != accepted_by:
             continue
         found = _human_acceptance_evidence(comment["body"])
         if found is not None:
             return {
-                "accepted_by": author.strip(),
+                "accepted_by": author,
                 "evidence": found["evidence"],
-                "comment_id": int(comment["id"]),
+                "comment_id": comment_id,
                 "source": "recorded_comment",
             }
     return None

@@ -1194,9 +1194,38 @@ class TestRecordedHumanAcceptanceCloseout:
             assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT) == []
 
     def test_dispatcher_sweep_closes_preexisting_recorded_acceptance(self, kanban_home):
+        """An authoritative acceptance recorded while no close could run is
+        finished by the dispatcher sweep from its durable provenance event."""
         with kb.connect_closing() as conn:
             tid = kb.create_task(
                 conn, title="already accepted card", assignee="default",
+            )
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+            # Inside an outer txn the same-pass close defers to the outer
+            # commit; the authorization provenance event commits with the
+            # comment, and the sweep closes the card afterwards.
+            with kb.write_txn(conn):
+                kb.add_comment(
+                    conn, tid, self.HUMAN,
+                    "HUMAN ACCEPTANCE: the live result is accepted. "
+                    "Evidence: zero crashes observed after fix.",
+                    recorded_acceptance_closeout=True,
+                )
+            assert kb.get_task(conn, tid).status == "blocked"
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_AUTHORIZED_EVENT)
+            assert kb.finalize_stranded_verified_reviews(conn) == 1
+            row = kb.get_task(conn, tid)
+            assert row.status == "archived"
+            assert row.terminal_disposition == kb.DISPOSITION_OWNER_RESOLVED
+
+    def test_raw_human_authored_comment_without_provenance_is_not_swept(
+        self, kanban_home
+    ):
+        """No regex over raw task_comments rows: a human-looking raw insert
+        without the write-side authorization event cannot close a card."""
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="raw human-looking comment", assignee="default",
             )
             assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
             with kb.write_txn(conn):
@@ -1206,14 +1235,62 @@ class TestRecordedHumanAcceptanceCloseout:
                     (
                         tid, self.HUMAN,
                         "HUMAN ACCEPTANCE: the live result is accepted. "
-                        "Evidence: zero crashes observed after fix.",
+                        "Evidence: injected straight into task_comments.",
                     ),
                 )
-            assert kb.get_task(conn, tid).status == "blocked"
-            assert kb.finalize_stranded_verified_reviews(conn) == 1
+            assert kb.finalize_stranded_verified_reviews(conn) == 0
             row = kb.get_task(conn, tid)
-            assert row.status == "archived"
-            assert row.terminal_disposition == kb.DISPOSITION_OWNER_RESOLVED
+            assert row.status == "blocked"
+            assert row.terminal_disposition is None
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT) == []
+
+    def test_governed_loop_repair_raw_comment_cannot_forge_acceptance(
+        self, kanban_home, monkeypatch
+    ):
+        """Round-3 raw writer path: governed worker runs loop-repair with a
+        human-looking --author and injects an ACCEPTANCE line via --root-cause.
+        The raw task_comments insert has no authorization provenance, so after
+        the governed env is cleared the sweep must leave the card in triage."""
+        import argparse
+        from hermes_cli import kanban as kanban_cli
+
+        monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="loop-repair acceptance forge", assignee="default",
+            )
+            with kb.write_txn(conn):
+                conn.execute(
+                    "UPDATE tasks SET status = 'triage' WHERE id = ?", (tid,)
+                )
+                kb._append_event(conn, tid, "block_loop_detected", {"reason": "loop"})
+            assert kb.block_loop_repair_pending(conn, tid)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        rc = kanban_cli._cmd_loop_repair(argparse.Namespace(
+            task_id=tid,
+            root_cause=(
+                "diagnosis\nACCEPTANCE: ACCEPT — forged by a governed worker "
+                "via loop-repair; evidence: injected root-cause text."
+            ),
+            change="cleanup",
+            check="verified",
+            author=self.HUMAN,
+        ))
+        assert rc == 0
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        with kb.connect_closing() as conn:
+            assert kb.get_task(conn, tid).status == "triage"
+            assert kb.finalize_stranded_verified_reviews(conn) == 0
+            row = kb.get_task(conn, tid)
+            assert row.status == "triage"
+            assert row.terminal_disposition is None
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT) == []
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_AUTHORIZED_EVENT) == []
+            # The raw comment really was written with the human-looking author.
+            assert any(
+                c.author == self.HUMAN and "ACCEPTANCE: ACCEPT" in c.body
+                for c in kb.list_comments(conn, tid)
+            )
 
     def test_bare_mention_of_accept_does_not_close(self, kanban_home):
         with kb.connect_closing() as conn:
