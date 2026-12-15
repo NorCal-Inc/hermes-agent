@@ -854,6 +854,104 @@ class TestIndependentVerifierReturnPath:
             assert _events(conn, tid, "verification_passed") == []
             assert _events(conn, tid, "verification_failed") == []
 
+    @staticmethod
+    def _set_subject_status(conn, tid, status):
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = ? WHERE id = ?", (status, tid),
+            )
+
+    def test_pass_closes_blocked_subject_in_the_same_pass(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            self._set_subject_status(conn, tid, "blocked")
+            assert kb.get_task(conn, tid).status == "blocked"
+
+            _run_verifier(conn, tid, "VERDICT: PASS\nEvidence matches the criteria.")
+
+            subject = kb.get_task(conn, tid)
+            assert subject.status == "done"
+            assert subject.verification_state == kb.VERIFICATION_VERIFIED
+            assert subject.terminal_disposition == kb.DISPOSITION_COMPLETED
+
+    def test_pass_closes_triage_subject_in_the_same_pass(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            self._set_subject_status(conn, tid, "triage")
+            assert kb.get_task(conn, tid).status == "triage"
+
+            _run_verifier(conn, tid, "VERDICT: PASS\nEvidence matches the criteria.")
+
+            subject = kb.get_task(conn, tid)
+            assert subject.status == "done"
+            assert subject.verification_state == kb.VERIFICATION_VERIFIED
+
+    def test_pass_closes_todo_subject_waiting_on_a_parent(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            parent = kb.create_task(
+                conn, title="unsatisfied parent", assignee="default",
+            )
+            kb.link_tasks(conn, parent, tid)
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (tid,))
+            assert kb.get_task(conn, tid).status == "todo"
+            assert kb._parents_satisfied(conn, tid) is False
+
+            _run_verifier(conn, tid, "VERDICT: PASS\nEvidence matches the criteria.")
+
+            subject = kb.get_task(conn, tid)
+            assert subject.status == "done"
+            assert subject.verification_state == kb.VERIFICATION_VERIFIED
+
+    def test_fail_leaves_blocked_subject_open(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            self._set_subject_status(conn, tid, "blocked")
+
+            _run_verifier(
+                conn, tid,
+                "VERDICT: FAIL\nEvidence does not match the criteria.",
+            )
+
+            subject = kb.get_task(conn, tid)
+            assert subject.status != "done"
+            assert subject.verification_state != kb.VERIFICATION_VERIFIED
+
+    def test_open_sibling_verifier_leaves_subject_open(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject_awaiting_verification(conn)
+            original = _verifier_child(conn, tid)
+            duplicate = kb.create_task(
+                conn,
+                title=f"Independent verification: {tid} (duplicate)",
+                assignee="default",
+                executor_lane=kb.DEFAULT_INDEPENDENT_VERIFIER_LANE,
+                parents=[tid],
+                gauntlet=True,
+            )
+            kb.add_task_relation(
+                conn, duplicate, tid, kb.RELATION_VERIFIES,
+                created_by="test",
+            )
+            assert kb.get_task(conn, duplicate).status not in ("done", "archived")
+
+            claimed = kb.claim_task(conn, original)
+            assert claimed is not None and claimed.status == "running"
+            _attest_codex_lane_run(conn, original, claimed.current_run_id)
+            assert kb.complete_task(
+                conn, original,
+                summary="VERDICT: PASS\nEvidence matches the criteria.",
+                expected_run_id=claimed.current_run_id,
+            ) is True
+
+            subject = kb.get_task(conn, tid)
+            assert subject.status != "done"
+            assert subject.verification_state == kb.VERIFICATION_VERIFIED
+            deferred = _events(conn, tid, "verified_completion_deferred")
+            assert deferred
+            assert "open verifier sibling" in deferred[-1][1]["reason"]
+
     def test_ordinary_task_completion_has_no_return_path(self, kanban_home):
         """Only the codex_verify lane returns verdicts to its parents."""
         with kb.connect_closing() as conn:
@@ -876,6 +974,60 @@ class TestIndependentVerifierReturnPath:
                 kb.VERIFICATION_PENDING
             )
             assert _events(conn, tid, "verifier_verdict_returned") == []
+
+
+class TestRecordedHumanAcceptanceCloseout:
+    def test_acceptance_comment_closes_blocked_card_same_pass(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="gateway crash cause", assignee="default",
+            )
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+            kb.add_comment(
+                conn, tid, "default",
+                "CHRISTOPHER DECISION, RELAYED BY LOCAL ERIKA 2026-12-15: "
+                "ACCEPT THE GATEWAY CRASH CARD ON THE LIVE RESULT. Worker cap "
+                "is now 8 and the gateway has been restarted; workers survive "
+                "the drops.",
+            )
+            row = kb.get_task(conn, tid)
+            assert row.status == "archived"
+            assert row.terminal_disposition == kb.DISPOSITION_OWNER_RESOLVED
+            assert "ACCEPT THE GATEWAY CRASH CARD" in (row.disposition_reason or "")
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT)
+
+    def test_dispatcher_sweep_closes_preexisting_recorded_acceptance(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="already accepted card", assignee="default",
+            )
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+            with kb.write_txn(conn):
+                conn.execute(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) "
+                    "VALUES (?, ?, ?, 1000)",
+                    (
+                        tid, "default",
+                        "HUMAN ACCEPTANCE: the live result is accepted. "
+                        "Evidence: zero crashes observed after fix.",
+                    ),
+                )
+            assert kb.get_task(conn, tid).status == "blocked"
+            assert kb.finalize_stranded_verified_reviews(conn) == 1
+            row = kb.get_task(conn, tid)
+            assert row.status == "archived"
+            assert row.terminal_disposition == kb.DISPOSITION_OWNER_RESOLVED
+
+    def test_bare_mention_of_accept_does_not_close(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="not accepted", assignee="default")
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+            kb.add_comment(
+                conn, tid, "default",
+                "We should probably accept this once verification finishes; "
+                "the verifier may accept or reject the evidence.",
+            )
+            assert kb.get_task(conn, tid).status == "blocked"
 
 
 # ---------------------------------------------------------------------------

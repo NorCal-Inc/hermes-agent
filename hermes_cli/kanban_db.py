@@ -363,6 +363,11 @@ DISPOSITION_DEAD_STOP = "dead_stop"
 # Christopher 2026-11-26: the owner says it is resolved -> it closes. No
 # verifier, repair or re-ask; his words are the record (owner_resolve()).
 DISPOSITION_OWNER_RESOLVED = "owner_resolved"
+# 2026-12-15 (Christopher order): a human acceptance recorded on the card is
+# final authority.  It closes the card in the same pass instead of waiting for
+# another worker run.  The event keeps the evidence durable and lets the
+# dispatcher replay/finish any acceptance recorded while no process was loaded.
+HUMAN_ACCEPTANCE_EVENT = "acceptance_recorded"
 VALID_TERMINAL_DISPOSITIONS = {
     DISPOSITION_COMPLETED,
     DISPOSITION_OVERTAKEN_BY_EVENTS,
@@ -7114,16 +7119,36 @@ def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) 
     if not author or not author.strip():
         raise ValueError("comment author is required")
     now = int(time.time())
+    comment_text = body.strip()
+    author_text = author.strip()
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     with write_txn(conn, allow_nested=True):
         _require_task(conn, task_id)
         cur = conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) "
-            "VALUES (?, ?, ?, ?)", (task_id, author.strip(), body.strip(), now),
+            "VALUES (?, ?, ?, ?)", (task_id, author_text, comment_text, now),
         )
+        comment_id = int(cur.lastrowid or 0)
         _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
-        return int(cur.lastrowid or 0)
+    # Same-pass accepted closeout: an explicit human acceptance recorded as a
+    # comment closes the card immediately instead of waiting for another worker
+    # run.  Only when the comment write is durably committed on this connection
+    # (nested callers leave it to the outer commit / dispatcher replay sweep).
+    if comment_id and not getattr(conn, "in_transaction", False):
+        found = _human_acceptance_evidence(comment_text)
+        if found is not None:
+            with contextlib.suppress(Exception):
+                _apply_recorded_acceptance(
+                    conn, task_id,
+                    {
+                        "accepted_by": author_text,
+                        "evidence": found["evidence"],
+                        "comment_id": comment_id,
+                        "source": "recorded_comment",
+                    },
+                )
+    return comment_id
 
 
 def _require_task(conn: sqlite3.Connection, task_id: str) -> None:
@@ -7616,36 +7641,319 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     return "ready"
 
 
-def finalize_stranded_verified_reviews(conn: sqlite3.Connection) -> int:
-    """Replay-safe finalizer for Gauntlet subjects already VERIFIED in review.
+# Explicit human-acceptance directives recorded on a card (comment or event).
+# Deliberately narrow: a bare mention of "accept" in ordinary prose must never
+# close a card.  Both the legacy Christopher/Erika relay shape and an explicit
+# `ACCEPTANCE: ACCEPT` / `CLOSEOUT: ACCEPT` marker are recognised, and the
+# comment must carry substantive evidence (not just the directive word).
+_HUMAN_ACCEPTANCE_DECISION_RE = re.compile(
+    r"^[\s>*_-]*(?:\*\*|__)?"
+    r"(?:CHRISTOPHER|OWNER|HUMAN|OPERATOR)\s+(?:DECISION|ORDER|ACCEPTANCE)"
+    r"(?:[^\n:]{0,120})?"
+    r"(?:\*\*|__)?\s*[:—=-]\s*(?:\*\*|__)?[^\n]*\bACCEPT(?:ED|S)?\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HUMAN_ACCEPTANCE_MARKER_RE = re.compile(
+    r"^[\s>*_-]*(?:\*\*|__)?(?:ACCEPTANCE|CLOSEOUT)(?:\*\*|__)?\s*[:=]\s*"
+    r"(?:\*\*|__)?(?:ACCEPT|ACCEPTED|CLOSE|CLOSED)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
 
-    A verifier PASS can be durable before the gateway process that knows how to
-    auto-finalize it is loaded (restart/deploy boundary).  Such a card must not
-    require another model/human relay.  On each dispatcher tick, finish only
-    cards whose persisted state already authorizes ordinary guarded completion.
-    ``complete_task`` re-checks parents, Gauntlet verification, regression, and
-    terminal-disposition invariants, so this helper adds no bypass.
+
+def _human_acceptance_evidence(body: Optional[str]) -> Optional[dict]:
+    """Return evidence dict when ``body`` records an explicit acceptance."""
+    text = str(body or "").strip()
+    if len(text) < 40:
+        return None
+    if not (
+        _HUMAN_ACCEPTANCE_DECISION_RE.search(text)
+        or _HUMAN_ACCEPTANCE_MARKER_RE.search(text)
+    ):
+        return None
+    return {"evidence": text[:4000]}
+
+
+def _recorded_human_acceptance(
+    conn: sqlite3.Connection, task_id: str
+) -> Optional[dict]:
+    """Find a durable recorded acceptance on ``task_id``, if any.
+
+    Fail-closed: never infers acceptance from status, counters or a bare
+    mention of the word.  A recorded acceptance event needs ``accepted`` truthy
+    and non-empty evidence; a comment needs the explicit directive shape plus
+    substantive evidence (see :func:`_human_acceptance_evidence`).
     """
+    row = conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, HUMAN_ACCEPTANCE_EVENT),
+    ).fetchone()
+    if row is not None:
+        payload = _json_dict(_row_get(row, "payload"))
+        if payload.get("accepted") and str(payload.get("evidence") or "").strip():
+            return {
+                "accepted_by": str(payload.get("accepted_by") or "recorded"),
+                "evidence": str(payload.get("evidence") or "")[:4000],
+                "comment_id": payload.get("comment_id"),
+                "source": str(payload.get("source") or "recorded_event"),
+            }
+    for comment in conn.execute(
+        "SELECT id, author, body FROM task_comments WHERE task_id = ? ORDER BY id DESC",
+        (task_id,),
+    ).fetchall():
+        found = _human_acceptance_evidence(comment["body"])
+        if found is not None:
+            return {
+                "accepted_by": str(comment["author"] or "recorded"),
+                "evidence": found["evidence"],
+                "comment_id": int(comment["id"]),
+                "source": "recorded_comment",
+            }
+    return None
+
+
+def _apply_recorded_acceptance(
+    conn: sqlite3.Connection,
+    task_id: str,
+    acceptance: Optional[dict] = None,
+) -> bool:
+    """Close a card on recorded human acceptance (same pass, no worker run).
+
+    Uses the existing owner-confirmed closeout semantics: ``archived`` with the
+    irreversible ``owner_resolved`` disposition and the acceptance evidence in
+    ``disposition_reason``/the ``acceptance_recorded`` event.  A dead-stop card
+    may be released by explicit human acceptance (same allowance as
+    :func:`owner_resolve`); other irreversible dispositions stay final.
+    Refuses a running/live card and any card without recorded evidence.
+    """
+    acc = acceptance if acceptance is not None else _recorded_human_acceptance(conn, task_id)
+    if acc is None:
+        return False
+    evidence = str(acc.get("evidence") or "").strip()
+    if not evidence:
+        return False
+    row = conn.execute(
+        "SELECT status, terminal_disposition, claim_lock, worker_pid, "
+        "       worker_started_at FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return False
+    prior_status = row["status"]
+    if prior_status in ("done", "archived", "running"):
+        return False
+    disp = row["terminal_disposition"]
+    if disp in IRREVERSIBLE_DISPOSITIONS and disp != DISPOSITION_DEAD_STOP:
+        return False
+    if _claim_is_live(row):
+        return False
+    who = str(acc.get("accepted_by") or "recorded").strip()[:200] or "recorded"
+    comment_id = acc.get("comment_id")
+    now = int(time.time())
+    disposition_reason = f"Accepted closeout by {who}: {evidence}"[:4000]
+    payload = {
+        "accepted": True,
+        "accepted_by": who,
+        "evidence": evidence[:4000],
+        "prior_status": prior_status,
+        "disposition": DISPOSITION_OWNER_RESOLVED,
+        "comment_id": comment_id,
+        "source": acc.get("source") or "recorded_acceptance",
+    }
+    with write_txn(conn):
+        run_id = _end_run(
+            conn, task_id, outcome="reclaimed", status="reclaimed",
+            summary="task closed on recorded human acceptance",
+        )
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status               = 'archived',
+                   terminal_disposition = ?,
+                   disposition_reason   = ?,
+                   disposition_at       = ?,
+                   claim_lock           = NULL,
+                   claim_expires        = NULL,
+                   worker_pid           = NULL
+             WHERE id = ?
+               AND status = ?
+               AND terminal_disposition IS ?
+            """,
+            (
+                DISPOSITION_OWNER_RESOLVED, disposition_reason, now,
+                task_id, prior_status, disp,
+            ),
+        )
+        if cur.rowcount != 1:
+            return False
+        if comment_id is None:
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    task_id, who,
+                    "ACCEPTED CLOSEOUT — closed on recorded human acceptance.\n\n"
+                    f"Evidence: {evidence[:4000]}",
+                    now,
+                ),
+            )
+        _append_event(
+            conn, task_id, HUMAN_ACCEPTANCE_EVENT, payload, run_id=run_id,
+        )
+    recompute_ready(conn)
+    with contextlib.suppress(Exception):
+        _sync_production_ledger(
+            conn, task_id, status="archived", phase="recorded_acceptance",
+            run_id=run_id,
+        )
+    return True
+
+
+def _open_sibling_verifier_ids(
+    conn: sqlite3.Connection, subject_id: str, *, exclude_verifier_id: Optional[str] = None
+) -> list[str]:
+    """Independent verifier children of ``subject_id`` still open (not terminal)."""
+    rows = conn.execute(
+        "SELECT DISTINCT c.id AS id FROM tasks c "
+        "WHERE c.executor_lane IN (?, ?) "
+        "AND c.status NOT IN ('done', 'archived') "
+        "AND ("
+        "  EXISTS (SELECT 1 FROM task_links l WHERE l.parent_id = ? AND l.child_id = c.id) "
+        "  OR EXISTS (SELECT 1 FROM task_relations r WHERE r.from_task_id = c.id "
+        "             AND r.to_task_id = ? AND r.relation = ?)"
+        ") ORDER BY c.id",
+        (
+            EXECUTOR_LANE_CODEX_VERIFY, EXECUTOR_LANE_CLAUDE_VERIFY,
+            subject_id, subject_id, RELATION_VERIFIES,
+        ),
+    ).fetchall()
+    return [str(r["id"]) for r in rows if str(r["id"]) != (exclude_verifier_id or "")]
+
+
+def _verifier_children_block_finalize(
+    conn: sqlite3.Connection,
+    subject_id: str,
+    *,
+    exclude_verifier_id: Optional[str] = None,
+) -> Optional[str]:
+    """Reason a VERIFIED subject must NOT close yet, or ``None``.
+
+    Fails closed on:
+      * any other verifier child of the subject still open;
+      * any other verifier child created in the current verification phase that
+        returned FAIL (a PASS from one verifier never overrides a sibling FAIL
+        in the same phase).
+    Historical FAIL verifiers from earlier phases are ignored: a later PASS is
+    the legitimate recovery path.
+    """
+    open_ids = _open_sibling_verifier_ids(
+        conn, subject_id, exclude_verifier_id=exclude_verifier_id,
+    )
+    if open_ids:
+        return "open verifier sibling(s): " + ", ".join(open_ids)
+    # Scope FAIL siblings to the CURRENT verification phase by event order, not
+    # wall-clock timestamps (two phases routinely share one second in tests and
+    # on a busy board).  ``request_review`` emits review_requested; every
+    # verifier it opens emits independent_verifier_child_created with its id.
+    last_review = conn.execute(
+        "SELECT MAX(id) AS id, MAX(created_at) AS at FROM task_events "
+        "WHERE task_id = ? AND kind = 'review_requested'",
+        (subject_id,),
+    ).fetchone()
+    if last_review is None or last_review["id"] is None:
+        return None
+    last_review_id = int(last_review["id"])
+    last_review_at = int(last_review["at"] or 0)
+    rows = conn.execute(
+        "SELECT DISTINCT c.id AS id, c.created_at AS created_at FROM tasks c "
+        "WHERE c.executor_lane IN (?, ?) "
+        "AND ("
+        "  EXISTS (SELECT 1 FROM task_links l WHERE l.parent_id = ? AND l.child_id = c.id) "
+        "  OR EXISTS (SELECT 1 FROM task_relations r WHERE r.from_task_id = c.id "
+        "             AND r.to_task_id = ? AND r.relation = ?)"
+        ") ORDER BY c.id",
+        (
+            EXECUTOR_LANE_CODEX_VERIFY, EXECUTOR_LANE_CLAUDE_VERIFY,
+            subject_id, subject_id, RELATION_VERIFIES,
+        ),
+    ).fetchall()
+    for row in rows:
+        vid = str(row["id"])
+        if vid == (exclude_verifier_id or ""):
+            continue
+        created = conn.execute(
+            "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? "
+            "AND kind = 'independent_verifier_child_created' "
+            "AND json_valid(payload) "
+            "AND json_extract(payload, '$.verifier_task') = ?",
+            (subject_id, vid),
+        ).fetchone()
+        if created is not None and created["id"] is not None:
+            if int(created["id"]) < last_review_id:
+                continue  # belongs to an earlier phase
+        elif int(row["created_at"] or 0) < last_review_at:
+            continue
+        verdict, _src = _verifier_reported_verdict(conn, vid)
+        if verdict == VERIFIER_VERDICT_FAIL:
+            return f"verifier {vid} returned FAIL in the current phase"
+    return None
+
+
+def finalize_stranded_verified_reviews(conn: sqlite3.Connection) -> int:
+    """Replay-safe finalizer for subjects already VERIFIED or accepted-closed.
+
+    Two same-pass closers live here so the dispatcher tick finishes cards whose
+    evidence is already durable without another worker/model run:
+
+    1. A durable independent verification PASS (``verification_state='verified'``,
+       no regression proof still owed, no open/FAILED sibling verifier) closes
+       the subject straight to ``done`` from *any* parked status: ``review``,
+       ``blocked``, ``triage``, ``todo`` (even while waiting on a parent) or
+       ``ready``.  Previously only ``review``/``blocked``/``ready``/``running``
+       reached complete_task's UPDATE and ``record_verification`` only accepted
+       ``review``; triage/todo could never close on the PASS path.
+    2. A human acceptance recorded on the card (event or explicit acceptance
+       comment) closes the card via the owner-confirmed ``owner_resolved``
+       disposition, including a dead-stop card, again with no new worker run.
+
+    Never closes a card whose verifier FAILED or is still open, and never
+    closes anything without a durable PASS or explicit recorded acceptance.
+    """
+    completed = 0
     rows = conn.execute(
         "SELECT id FROM tasks "
-        "WHERE status = 'review' "
+        "WHERE status IN ('review', 'blocked', 'triage', 'todo', 'ready') "
         "AND verification_state = ? "
         "AND regression_required = 0 "
         "AND terminal_disposition IS NULL",
         (VERIFICATION_VERIFIED,),
     ).fetchall()
-    completed = 0
     for row in rows:
         task_id = row["id"]
-        if not gauntlet_required(conn, task_id):
+        if _verifier_children_block_finalize(conn, task_id) is not None:
             continue
         if complete_task(
             conn, task_id,
             summary=(
                 "Replay finalization: persisted independent VERIFIED verdict "
-                "already authorizes guarded Gauntlet completion."
+                "already authorizes guarded completion."
             ),
+            verified_finalize=True,
         ):
+            completed += 1
+    accepted_rows = conn.execute(
+        "SELECT id FROM tasks "
+        "WHERE status IN ('review', 'blocked', 'triage', 'todo', 'ready') "
+        "AND (terminal_disposition IS NULL OR terminal_disposition = ?) "
+        "ORDER BY id",
+        (DISPOSITION_DEAD_STOP,),
+    ).fetchall()
+    for row in accepted_rows:
+        task_id = row["id"]
+        acceptance = _recorded_human_acceptance(conn, task_id)
+        if acceptance is None:
+            continue
+        if _apply_recorded_acceptance(conn, task_id, acceptance):
             completed += 1
     return completed
 
@@ -12398,6 +12706,13 @@ def _return_verifier_verdict_to_subjects(
                         None if passed else
                         f"independent verifier {verifier_task_id} returned FAIL"
                     ),
+                    # 2026-12-15: the subject may be parked in blocked/triage/
+                    # todo (e.g. a blocked card whose evidence has now been
+                    # verified, or a subject waiting on a parent). The
+                    # independent verifier's pending phase still owns it, so the
+                    # attested verdict is recorded on it instead of being
+                    # refused off the review-lane status.
+                    allow_parked_verification=True,
                 )
                 with write_txn(conn):
                     _append_event(
@@ -12428,12 +12743,28 @@ def _return_verifier_verdict_to_subjects(
                                 f"FAIL. Verifier finding (verbatim, bounded):\n\n{finding}",
                             )
                 # A successful independent PASS is the final authority needed
-                # by a parked Gauntlet subject. Finalize it immediately through
-                # the ordinary guarded completion path instead of requiring a
-                # model/human to relay the already-durable verdict back into
-                # complete_task(). FAIL deliberately does not finalize: the
-                # record_verification failure path routes the subject to rework.
+                # by a parked subject, whatever column it was parked in. Finalize
+                # it immediately through the ordinary guarded completion path
+                # instead of requiring a model/human to relay the already-durable
+                # verdict back into complete_task(). FAIL deliberately does not
+                # finalize: the record_verification failure path routes the
+                # subject to rework. An open or FAILED sibling verifier leaves
+                # the subject open (the PASS is durable; a later tick reconciles
+                # once the siblings settle).
                 if passed and ok and detail == VERIFICATION_VERIFIED:
+                    blocker = _verifier_children_block_finalize(
+                        conn, subject_id, exclude_verifier_id=verifier_task_id,
+                    )
+                    if blocker is not None:
+                        with write_txn(conn):
+                            _append_event(
+                                conn, subject_id, "verified_completion_deferred",
+                                {
+                                    "verifier_task": verifier_task_id,
+                                    "reason": blocker,
+                                },
+                            )
+                        continue
                     completed = complete_task(
                         conn,
                         subject_id,
@@ -12441,6 +12772,7 @@ def _return_verifier_verdict_to_subjects(
                             f"Independent verifier {verifier_task_id} returned PASS; "
                             "subject finalized from the durable verified state."
                         ),
+                        verified_finalize=True,
                     )
                     if not completed:
                         with write_txn(conn):
@@ -13935,8 +14267,17 @@ def complete_task(
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
     regression_evidence: Optional[dict] = None,
+    verified_finalize: bool = False,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
+
+    ``verified_finalize`` is the internal same-pass finalizer for a subject
+    whose durable independent verification head is already ``verified``.  It
+    additionally accepts the parked ``triage``/``todo`` statuses and does not
+    require the subject's parents to be satisfied (a verified subject waiting
+    on a parent still closes straight to ``done``), matching Christopher's
+    2026-12-15 order.  It fails closed unless ``verification_state='verified'``
+    is materialised on the row, so callers cannot use it to bypass the gate.
 
     ``ready`` is accepted for manual CLI completion, ``review`` for human
     approval. A ``running`` task under a live claim is only completed with
@@ -13962,7 +14303,13 @@ def complete_task(
     """
     now = int(time.time())
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
-    if not _parents_satisfied(conn, task_id):
+    if verified_finalize:
+        vcheck = conn.execute(
+            "SELECT verification_state FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if vcheck is None or vcheck["verification_state"] != VERIFICATION_VERIFIED:
+            return False
+    elif not _parents_satisfied(conn, task_id):
         return False
 
     # Gate: the executor's own admission. A completion whose summary/result
@@ -14100,8 +14447,10 @@ def complete_task(
         return False
     with write_txn(conn):
         # Hard invariant even for human review approval: a parent may have
-        # reopened while this task waited.
-        if not _parents_satisfied(conn, task_id):
+        # reopened while this task waited.  A verified-finalize pass is exempt:
+        # the durable independent PASS is the final authority even when the
+        # subject was waiting on a parent.
+        if not verified_finalize and not _parents_satisfied(conn, task_id):
             return False
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
@@ -14259,6 +14608,13 @@ def complete_task(
                     run_id=review_run_id,
                 )
         verified_guard = 1 if require_verified else 0
+        status_list_sql = ", ".join(
+            f"'{s}'" for s in (
+                ("running", "ready", "blocked", "review", "triage", "todo")
+                if verified_finalize
+                else ("running", "ready", "blocked", "review")
+            )
+        )
         # Refuse to close a LIVE worker's run without proof of ownership
         # (expected_run_id) or an explicit human override (force=True); see
         # _claim_is_live for what "live" means.
@@ -14281,8 +14637,8 @@ def complete_task(
                        terminal_disposition = ?,
                        disposition_at = ?
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
-                   -- Gauntlet: EXECUTING -> COMPLETED is unreachable unless a
+                  AND status IN (""" + status_list_sql + """)
+                  -- Gauntlet: EXECUTING -> COMPLETED is unreachable unless a
                    -- VERIFIED verdict is already materialised on the row, and
                    -- a repair still owing regression evidence is unreachable
                    -- even with one (only a PASS that spent a live proof
@@ -16027,6 +16383,7 @@ def record_verification(
     expected_run_id: Optional[int] = None,
     route_on_failure: bool = True,
     regression_evidence: Optional[dict] = None,
+    allow_parked_verification: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Record the VERIFIED / failed verdict for a task in the review lane.
 
@@ -16036,6 +16393,14 @@ def record_verification(
     implementer's own ``running`` task is refused, which is what makes the
     Gauntlet chain non-bypassable: the executor has no route to the state its
     own completion requires.
+
+    ``allow_parked_verification`` is the narrow independent-verifier return-path
+    exception (2026-12-15): a subject parked in ``blocked``/``triage``/``todo``
+    still owns a pending verification phase, so the attested verifier's PASS or
+    FAIL must land on it in the same pass instead of being refused with
+    "verification is only valid from the review lane".  Only
+    :func:`_return_verifier_verdict_to_subjects` passes True; every other
+    caller keeps the strict review-lane contract.
 
     ``evidence`` is a free-form dict of falsifiable facts (commands, exit
     codes, test counts, artefact paths) persisted on the ledger row. It is
@@ -16076,9 +16441,13 @@ def record_verification(
         if row is None:
             return False, "task not found"
         status = row["status"]
-        if status == "review":
-            # Parked awaiting a verifier. No run in flight to bind to; the
-            # verdict attaches to the run that requested the review.
+        if status == "review" or (
+            allow_parked_verification and status in ("blocked", "triage", "todo")
+        ):
+            # Parked awaiting a verifier (or a parked card whose pending
+            # verification phase still belongs to its independent verifier).
+            # No run in flight to bind to; the verdict attaches to the run that
+            # requested the review.
             phase_run_id = None
         elif status == "running":
             review_run_id, run_reviewer = _review_run_verification(conn, task_id)
