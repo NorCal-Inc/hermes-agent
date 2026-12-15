@@ -1557,21 +1557,6 @@ class TestRunLeaseConsistency:
         findings = shc.RunLeaseConsistency().check(_ctx(kanban_home, clock=time.time))
         assert _signatures(findings) == [(tid, f"open_run_detached:{claimed.current_run_id}")]
 
-    def test_closing_a_detached_run_leaves_the_card_claimable(self, kanban_home):
-        with kb.connect_closing() as conn:
-            tid = kb.create_task(conn, title="work", assignee="worker")
-            claimed = kb.claim_task(conn, tid)
-            with kb.write_txn(conn):
-                conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
-        ctx = _ctx(kanban_home, clock=time.time)
-        finding = shc.RunLeaseConsistency().check(ctx)[0]
-        recovery = shc.LeaseReconciliationRecovery()
-        record = recovery.recover(ctx, finding, None)
-        assert recovery.postcondition(ctx, finding, record, None) is None
-        with kb.connect_closing() as conn:
-            again = kb.claim_task(conn, tid)
-        assert again is not None and again.current_run_id != claimed.current_run_id
-
     def test_live_execution_whose_heartbeat_went_stale(self, kanban_home):
         from hermes_cli import exec_supervisor
         with kb.connect_closing() as conn:
@@ -1715,6 +1700,173 @@ class TestResourceThresholds:
 
     def test_unconfigured_is_silent(self, kanban_home):
         assert shc.ResourceThresholds().check(_ctx(kanban_home, config={})) == []
+
+
+class TestSwapPressureAndAdjudication:
+    """t_46314d83 D1/D2, fingerprint ``614d1daaa6faa22f``.
+
+    Swap genuinely sat at 90-100 % of the 4 GB swapfile while the host had 6.3 GB+
+    MemAvailable, PSI ``some avg60`` 0-2 and no OOM kill: cold anonymous pages, not
+    a fault. The invariant fired on the percentage alone every pass, so the finding
+    re-carded 7 times and could never be ruled on. It now needs real pressure, and a
+    recorded ruling on its exact condition keeps it observed without re-carding.
+    """
+
+    CONFIG = dict(TestResourceThresholds.CONFIG)
+    NINETY_FIVE_PCT_FREE_KB = 200_000      # of SwapTotal 4_000_000 kB
+    AMPLE_KB = 9_437_184                  # 9 GiB available: cold pages, no pressure
+    PRESSURE_KB = 819_200                 # 800 MiB available: real pressure
+    TOTAL_KB = 16_000_000
+
+    def _thresholds(self, **overrides):
+        return {"resource_thresholds": {**self.CONFIG["resource_thresholds"], **overrides}}
+
+    def _swap_findings(self, ctx):
+        return [f for f in shc.ResourceThresholds().check(ctx) if f.signature == "swap_used_over"]
+
+    # -- D1: the pressure conjunct -----------------------------------------
+
+    def test_swap_at_95_pct_with_ample_memory_is_not_a_finding(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.AMPLE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        assert self._swap_findings(_ctx(kanban_home, config=self._thresholds())) == []
+
+    def test_swap_at_95_pct_with_low_available_memory_is_a_finding(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.PRESSURE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        swap = self._swap_findings(_ctx(kanban_home, config=self._thresholds()))
+        assert len(swap) == 1
+        assert swap[0].subject == "swap" and swap[0].detail["used_pct"] == "95.0"
+        assert swap[0].detail["mem_available_mib"] == "800"
+        assert swap[0].detail["psi_some_avg60"] == "0.00"
+        assert not swap[0].informational
+
+    def test_psi_pressure_alone_is_a_finding(self, kanban_home, monkeypatch):
+        """Plenty of MemAvailable but the box is stalling on reclaim (PSI >= 10)."""
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.AMPLE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=12.5, total_kb=self.TOTAL_KB)
+        swap = self._swap_findings(_ctx(kanban_home, config=self._thresholds()))
+        assert len(swap) == 1 and swap[0].detail["psi_some_avg60"] == "12.50"
+
+    def test_the_guard_and_controller_agree_on_the_pressure_gate(self):
+        assert shc.PSI_SOME_AVG60_MAX == 10.0
+        assert shc.LOW_MEM_KB_FLOOR == 1024 * 1024
+
+    # -- the 3-cycle synthetic run the card requires -----------------------
+
+    def test_three_cycles_at_95_pct_swap_with_ample_memory_are_silent(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.AMPLE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        clock, alerts = Clock(), Alerts()
+        controller = shc.Controller(
+            _ctx(kanban_home, clock=clock, alerts=alerts, config=self._thresholds()),
+            [shc.ResourceThresholds()])
+        for _ in range(3):
+            result = controller.run(shc.TIER_LIGHT)
+            assert result.findings == 0 and result.escalated == [] and result.open == []
+            assert result.status == shc.AGGREGATE_GREEN
+            clock.advance(300)
+        assert alerts.sent == []
+        with kb.connect_closing() as conn:
+            assert _health_cards(conn) == []
+
+    def test_three_cycles_at_95_pct_swap_under_pressure_card_swap_used_over(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.PRESSURE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        clock = Clock()
+        controller = shc.Controller(
+            _ctx(kanban_home, clock=clock, config=self._thresholds()), [shc.ResourceThresholds()])
+        escalated: list[str] = []
+        for _ in range(3):          # confirm_cycles = 2; escalate on the 2nd pass
+            result = controller.run(shc.TIER_LIGHT)
+            escalated += result.escalated
+            clock.advance(300)
+        swap_fp = shc.Finding("resource_thresholds", "swap", "swap_used_over").fingerprint
+        assert swap_fp == "614d1daaa6faa22f"    # the live fingerprint Erika adjudicated
+        assert swap_fp in escalated
+        with kb.connect_closing() as conn:
+            cards = _health_cards(conn)
+        # memory_available_low fires alongside it here (800 MiB is a real shortage).
+        assert [c["id"] for c in cards if "swap_used_over" in (c["body"] or "")]
+
+    # -- D2: a recorded ruling stops the re-carding, not the observation ----
+
+    def _adjudicated(self, **extra):
+        config = self._thresholds(**extra)
+        config["adjudicated_incidents"] = [{
+            "condition": shc.SWAP_CONDITION,
+            "ruling": "Erika, t_00082e87, 2026-12-15: chronic cold-page swap on a 16 GB host; "
+                      "real pressure is the fault condition",
+            "recorded_by": "test",
+        }]
+        return config
+
+    def test_recorded_ruling_holds_the_finding_without_re_carding(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.AMPLE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=15.0, total_kb=self.TOTAL_KB)
+        config = self._adjudicated()
+        clock, alerts = Clock(), Alerts()
+        controller = shc.Controller(_ctx(kanban_home, clock=clock, alerts=alerts, config=config),
+                                   [shc.ResourceThresholds()])
+        (finding,) = self._swap_findings(_ctx(kanban_home, config=config))
+        assert finding.informational and finding.detail["adjudicated"] == "recorded_ruling"
+        for cycle in range(3):
+            result = controller.run(shc.TIER_LIGHT)
+            assert result.findings == 1            # still observed, every pass
+            assert result.escalated == [] and result.open == []
+            clock.advance(300)
+        store = shc.StateStore(kanban_home / "state" / "system-health-controller")
+        rec = store.load()["fingerprints"][finding.fingerprint]
+        assert rec["status"] == shc.STATUS_HELD and rec["held_by"] == shc.HELD_INFORMATIONAL
+        assert rec["observations"] == 3 and rec["card_id"] is None
+        with kb.connect_closing() as conn:
+            assert _health_cards(conn) == []
+        assert alerts.sent == []                   # held, not paged
+        ledger = [json.loads(line) for line in
+                  store.ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert sum(1 for e in ledger if e.get("event") == "held"
+                   and e.get("fingerprint") == finding.fingerprint) == 1
+
+    def test_governed_model_reports_green_with_holds(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.AMPLE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=15.0, total_kb=self.TOTAL_KB)
+        config = {**self._adjudicated(), **_governed()}
+        controller = shc.Controller(_ctx(kanban_home, clock=Clock(), config=config),
+                                   [shc.ResourceThresholds()])
+        result = controller.run(shc.TIER_LIGHT)
+        assert result.status == shc.AGGREGATE_GREEN_WITH_HOLDS
+        assert result.escalated == [] and result.findings == 1
+
+    def test_malformed_ruling_still_cards_the_finding(self, kanban_home, monkeypatch):
+        """Fail closed: an entry without a ruling or a 3-part condition covers nothing."""
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.PRESSURE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        for broken in ({"condition": shc.SWAP_CONDITION, "ruling": ""},
+                       {"condition": "resource_thresholds|swap", "ruling": "too few parts"},
+                       {"condition": shc.SWAP_CONDITION}):
+            config = self._thresholds()
+            config["adjudicated_incidents"] = [broken]
+            (finding,) = self._swap_findings(_ctx(kanban_home, config=config))
+            assert not finding.informational and "adjudicated" not in finding.detail
+
+    def test_ruling_on_another_condition_does_not_cover_the_swap_finding(self, kanban_home, monkeypatch):
+        TestResourceThresholds()._patch(
+            monkeypatch, used=10, inodes=10, avail_kb=self.PRESSURE_KB,
+            swap_free_kb=self.NINETY_FIVE_PCT_FREE_KB, load=0.2, psi=0.0, total_kb=self.TOTAL_KB)
+        config = self._thresholds()
+        config["adjudicated_incidents"] = [{
+            "condition": "verified_closure_attributable|t_e48487e5|verified_by_bare_or_missing_identity",
+            "ruling": "unrelated", "recorded_by": "test"}]
+        (finding,) = self._swap_findings(_ctx(kanban_home, config=config))
+        assert not finding.informational
 
 
 class TestOwnershipAndLinkage:

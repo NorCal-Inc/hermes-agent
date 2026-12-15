@@ -2566,7 +2566,18 @@ class ResourceThresholds(Invariant):
         if swap_total:
             swap_pct = (swap_total - (swap_free or 0)) * 100.0 / swap_total
             if swap_pct >= float(cfg.get("swap_used_pct", 90)):
-                out.append(Finding(self.name, "swap", "swap_used_over", {"used_pct": f"{swap_pct:.1f}"}))
+                pressure, pressure_detail = swap_pressure(cfg, total, available)
+                if pressure:
+                    adjudicated = SWAP_CONDITION in adjudicated_conditions(ctx.config)
+                    detail = {"used_pct": f"{swap_pct:.1f}",
+                              "threshold": str(cfg.get("swap_used_pct", 90)), **pressure_detail}
+                    if adjudicated:
+                        # A recorded ruling on the exact condition keeps the finding
+                        # visible every pass but never re-cards it (D2). A malformed
+                        # entry is not in the set, so the record stays flagged.
+                        detail["adjudicated"] = "recorded_ruling"
+                    out.append(Finding(self.name, "swap", "swap_used_over", detail,
+                                       informational=adjudicated))
         cpus = os.cpu_count() or 1
         per_cpu = _loadavg5() / cpus
         if per_cpu > float(cfg.get("load_per_cpu", 2.0)):
