@@ -5372,7 +5372,10 @@ def _open_auto_repair(
         # decision already landed as the terminal disposition itself.
         # Root-caused 2026-10-23 (t_ae87c65e) from t_0adeb90a/t_68332405,
         # three nested zombie repair cards against an archived t_1ee44487.
-        _append_event(
+        # One record per distinct refusal, not one per caller tick: the stall
+        # router re-offered the same dead-stopped subject every 5 minutes and
+        # wrote 7,387 identical events on 25 cards in 60 days (t_c74fb1e5).
+        _emit_unless_last_identical(
             conn, subject_id, "repair_skipped_terminal_subject",
             {
                 "terminal_disposition": row["terminal_disposition"],

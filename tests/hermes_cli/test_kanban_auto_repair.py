@@ -705,6 +705,26 @@ class TestNoRepairAgainstTerminalSubject:
                 conn, tid, relation=kb.RELATION_REPAIRS, direction="to",
             ) == []
 
+    def test_terminal_subject_refusal_is_recorded_once_per_distinct_payload(self, kanban_home):
+        """t_c74fb1e5: a caller that re-offers the same terminal subject every
+        tick must not write one suppressor event per tick (7,387 in 60 days)."""
+        with kb.connect_closing() as conn:
+            tid = _running_task(conn)
+            assert kb.block_task(conn, tid, reason="obsolete", kind="needs_input")
+            ok, reason = kb.reconcile_overtaken_by_events(
+                conn, tid, actor="erika", reason="superseded",
+                evidence="superseded by a later decision",
+            )
+            assert ok, reason
+            for _ in range(5):
+                assert kb._open_auto_repair(
+                    conn, tid, cause="boom", trigger="stall_watchdog",
+                ) is None
+            assert len(_events(conn, tid, "repair_skipped_terminal_subject")) == 1
+            # A different trigger is a distinct refusal and is still recorded.
+            kb._open_auto_repair(conn, tid, cause="boom", trigger="crashed")
+            assert len(_events(conn, tid, "repair_skipped_terminal_subject")) == 2
+
     def test_supersede_auto_repair_also_refuses_terminal_subject(self, kanban_home):
         """Same guard applies via the supersede path (repeated gate-red repair)."""
         with kb.connect_closing() as conn:
