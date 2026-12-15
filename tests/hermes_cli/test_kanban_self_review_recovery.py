@@ -1084,6 +1084,74 @@ class TestRecordedHumanAcceptanceCloseout:
                 recorded_acceptance_closeout=True,
             )
             assert kb.get_task(conn, tid).status == "blocked"
+            refused = _events(conn, tid, kb.HUMAN_ACCEPTANCE_REFUSED_EVENT)
+            assert refused and refused[-1][1]["comment_id"] > 0
+            # The refusal must be DURABLE: clearing the governed env and running
+            # the dispatcher replay sweep must not resurrect the comment as a
+            # human acceptance.
+            monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+            assert kb.finalize_stranded_verified_reviews(conn) == 0
+            row = kb.get_task(conn, tid)
+            assert row.status == "blocked"
+            assert row.terminal_disposition is None
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT) == []
+
+    def test_cli_governed_author_override_does_not_survive_sweep(
+        self, kanban_home, monkeypatch
+    ):
+        """The real CLI comment path with --author christopher under a governed
+        worker env must stay refused after the env is gone and the sweep runs."""
+        import argparse
+        from hermes_cli import kanban as kanban_cli
+
+        monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="governed CLI --author forge", assignee="default",
+            )
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        rc = kanban_cli._cmd_comment(argparse.Namespace(
+            task_id=tid,
+            text=[
+                "ACCEPTANCE: ACCEPT — forged by a governed worker via CLI "
+                "--author; evidence: none beyond this line."
+            ],
+            author=self.HUMAN,
+            max_len=None,
+        ))
+        assert rc == 0
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        with kb.connect_closing() as conn:
+            assert kb.get_task(conn, tid).status == "blocked"
+            assert kb.finalize_stranded_verified_reviews(conn) == 0
+            row = kb.get_task(conn, tid)
+            assert row.status == "blocked"
+            assert row.terminal_disposition is None
+            assert _events(conn, tid, kb.HUMAN_ACCEPTANCE_EVENT) == []
+            refused = _events(conn, tid, kb.HUMAN_ACCEPTANCE_REFUSED_EVENT)
+            assert refused and refused[-1][1]["comment_id"] > 0
+
+    def test_internal_surface_human_authored_acceptance_refused_durably(
+        self, kanban_home
+    ):
+        """A caller that does not opt into the human acceptance surface cannot
+        record acceptance even with a human-looking author string."""
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(
+                conn, title="internal surface human author", assignee="default",
+            )
+            assert kb.block_task(conn, tid, reason="waiting", kind="needs_input")
+            kb.add_comment(
+                conn, tid, self.HUMAN,
+                "ACCEPTANCE: ACCEPT — internal caller passed a human-looking "
+                "author without opting into the human acceptance surface.",
+            )
+            assert kb.get_task(conn, tid).status == "blocked"
+            assert kb.finalize_stranded_verified_reviews(conn) == 0
+            row = kb.get_task(conn, tid)
+            assert row.status == "blocked"
+            assert row.terminal_disposition is None
 
     def test_internal_add_comment_never_triggers_acceptance_closeout(
         self, kanban_home

@@ -368,6 +368,15 @@ DISPOSITION_OWNER_RESOLVED = "owner_resolved"
 # another worker run.  The event keeps the evidence durable and lets the
 # dispatcher replay/finish any acceptance recorded while no process was loaded.
 HUMAN_ACCEPTANCE_EVENT = "acceptance_recorded"
+# Durable write-time provenance for acceptance-shaped comments: written in the
+# same transaction as the comment when the write-side authority gate refuses it
+# (governed run context, automation/internal author, or a comment surface that
+# is not human-facing).  The dispatcher replay sweep runs outside the writer's
+# process and cannot see its environment, so without this marker a governed
+# worker could forge a human-looking acceptance comment that closes the card on
+# the next tick.  ``_recorded_human_acceptance`` skips every comment id named
+# by one of these events.
+HUMAN_ACCEPTANCE_REFUSED_EVENT = "acceptance_comment_refused"
 VALID_TERMINAL_DISPOSITIONS = {
     DISPOSITION_COMPLETED,
     DISPOSITION_OVERTAKEN_BY_EVENTS,
@@ -7137,6 +7146,20 @@ def add_comment(
     now = int(time.time())
     comment_text = body.strip()
     author_text = author.strip()
+    # Decide acceptance provenance ONCE, at write time, for any acceptance-shaped
+    # comment.  A refusal (governed run context, automation/internal identity, or
+    # a caller that is not a human-facing surface) is recorded as a durable
+    # event keyed to the comment id inside the comment's own transaction, so the
+    # dispatcher replay sweep — which runs with the writer's env long gone —
+    # skips it forever instead of resurrecting it on the next tick.
+    acceptance_found = _human_acceptance_evidence(comment_text)
+    acceptance_refusal: Optional[str] = None
+    if acceptance_found is not None:
+        acceptance_refusal = _acceptance_authority_refusal(conn, author_text)
+        if acceptance_refusal is None and not recorded_acceptance_closeout:
+            acceptance_refusal = (
+                "comment was not written through a human acceptance surface"
+            )
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     with write_txn(conn, allow_nested=True):
@@ -7147,6 +7170,15 @@ def add_comment(
         )
         comment_id = int(cur.lastrowid or 0)
         _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
+        if acceptance_found is not None and acceptance_refusal is not None:
+            _append_event(
+                conn, task_id, HUMAN_ACCEPTANCE_REFUSED_EVENT,
+                {
+                    "comment_id": comment_id,
+                    "author": author_text,
+                    "reason": acceptance_refusal,
+                },
+            )
     # Same-pass accepted closeout: an explicit human acceptance recorded as a
     # comment closes the card immediately instead of waiting for another worker
     # run.  Only when the write is durably committed on this connection
@@ -7155,21 +7187,21 @@ def add_comment(
     # (mirrors owner_resolve's gates).
     if (
         recorded_acceptance_closeout
+        and acceptance_found is not None
+        and acceptance_refusal is None
         and comment_id
         and not getattr(conn, "in_transaction", False)
     ):
-        found = _human_acceptance_evidence(comment_text)
-        if found is not None and _acceptance_authority_refusal(conn, author_text) is None:
-            with contextlib.suppress(Exception):
-                _apply_recorded_acceptance(
-                    conn, task_id,
-                    {
-                        "accepted_by": author_text,
-                        "evidence": found["evidence"],
-                        "comment_id": comment_id,
-                        "source": "recorded_comment",
-                    },
-                )
+        with contextlib.suppress(Exception):
+            _apply_recorded_acceptance(
+                conn, task_id,
+                {
+                    "accepted_by": author_text,
+                    "evidence": acceptance_found["evidence"],
+                    "comment_id": comment_id,
+                    "source": "recorded_comment",
+                },
+            )
     return comment_id
 
 
@@ -7793,10 +7825,26 @@ def _recorded_human_acceptance(
                 "comment_id": payload.get("comment_id"),
                 "source": str(payload.get("source") or "recorded_event"),
             }
+    refused_comment_ids: set[int] = set()
+    for refused_row in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? "
+        "AND json_valid(payload)",
+        (task_id, HUMAN_ACCEPTANCE_REFUSED_EVENT),
+    ).fetchall():
+        refused_payload = _json_dict(_row_get(refused_row, "payload"))
+        refused_cid = refused_payload.get("comment_id")
+        if isinstance(refused_cid, bool):
+            continue
+        if isinstance(refused_cid, int) or (
+            isinstance(refused_cid, str) and refused_cid.isdigit()
+        ):
+            refused_comment_ids.add(int(refused_cid))
     for comment in conn.execute(
         "SELECT id, author, body FROM task_comments WHERE task_id = ? ORDER BY id DESC",
         (task_id,),
     ).fetchall():
+        if int(comment["id"]) in refused_comment_ids:
+            continue
         author = str(comment["author"] or "")
         if _acceptance_authority_refusal(conn, author, check_context=False) is not None:
             continue
