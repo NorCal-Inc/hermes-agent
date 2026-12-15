@@ -48,6 +48,7 @@ def test_active_profile_config_value_still_wins(monkeypatch):
 
 def test_unset_both_scopes_falls_back_to_default(monkeypatch):
     _fake_configs(monkeypatch, active_cfg={}, root_cfg={})
+    assert se._norcal_configured_executive_profile_explicit() == ""
     assert se._norcal_configured_executive_profile() == "default"
     assert se._norcal_thin_executive_mode(_Source("default")) is True
     assert se._norcal_thin_executive_mode(_Source("erika")) is False

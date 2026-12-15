@@ -343,9 +343,15 @@ def _norcal_thin_executive_desktop_toolsets(session_platform: str) -> list[str] 
     if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
         return None
     try:
-        from gateway.session_execution import _norcal_configured_executive_profile
+        from gateway.session_execution import _norcal_configured_executive_profile_explicit
         from hermes_cli.profiles import current_profile_name
-        configured = _norcal_configured_executive_profile()
+        configured = _norcal_configured_executive_profile_explicit()
+        if not configured:
+            # Only an explicitly configured orchestrator profile opts into the ceiling;
+            # installs without ``kanban.orchestrator_profile`` keep their Desktop/TUI
+            # toolsets untouched (the literal "default" fallback is gateway-only legacy
+            # behavior and must not silently cap every stock install's Desktop chat).
+            return None
         active = str(current_profile_name() or "default").strip().lower()
         if active != configured:
             return None

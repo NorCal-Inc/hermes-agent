@@ -24,6 +24,7 @@ def fake_erika(monkeypatch):
 
     monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
     monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.setattr(se, "_norcal_configured_executive_profile_explicit", lambda: "erika")
     monkeypatch.setattr(se, "_norcal_configured_executive_profile", lambda: "erika")
     monkeypatch.setattr(prof, "current_profile_name", lambda default=None: "erika")
     return monkeypatch
@@ -52,9 +53,29 @@ class TestThinExecutiveDesktopToolset:
 
         monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.setattr(se, "_norcal_configured_executive_profile_explicit", lambda: "erika")
         monkeypatch.setattr(se, "_norcal_configured_executive_profile", lambda: "erika")
         monkeypatch.setattr(prof, "current_profile_name", lambda default=None: "default")
         assert server._norcal_thin_executive_desktop_toolsets("desktop") is None
+
+    def test_unset_orchestrator_profile_leaves_default_desktop_untouched(self, monkeypatch):
+        """Stock installs (no kanban.orchestrator_profile) must keep their Desktop toolsets.
+
+        Regression: the desktop gate originally reused the gateway lookup, whose
+        "default" fallback then capped every install's default-profile Desktop chat
+        and broke the existing gui_surface_toolsets / tools_readback_scope tests.
+        """
+        import gateway.session_execution as se
+        import hermes_cli.profiles as prof
+
+        monkeypatch.delenv("HERMES_TUI_TOOLSETS", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.setattr(se, "_norcal_configured_executive_profile_explicit", lambda: "")
+        monkeypatch.setattr(se, "_norcal_configured_executive_profile", lambda: "default")
+        monkeypatch.setattr(prof, "current_profile_name", lambda default=None: "default")
+        assert server._norcal_thin_executive_desktop_toolsets("desktop") is None
+        toolsets = server._load_enabled_toolsets("desktop")
+        assert "executive" not in (toolsets or [])
 
     def test_kanban_worker_env_never_gets_the_gate(self, fake_erika):
         fake_erika.setenv("HERMES_KANBAN_TASK", "t_1234")
