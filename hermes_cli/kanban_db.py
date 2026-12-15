@@ -8216,8 +8216,39 @@ def _verifier_children_block_finalize(
             continue
         verdict, _src = _verifier_reported_verdict(conn, vid)
         if verdict == VERIFIER_VERDICT_FAIL:
+            # 2026-12-15 (t_6917396a): a FAIL that had already come back
+            # before the passing verifier was even opened is not a sibling;
+            # the later verifier is the re-check of the work after that FAIL.
+            # A verifier released after a repair opens without a new
+            # review_requested, so the phase boundary alone kept counting the
+            # answered FAIL and deferred the PASS forever.
+            if exclude_verifier_id and _fail_answered_by_later_verifier(
+                conn, subject_id, vid, exclude_verifier_id,
+            ):
+                continue
             return f"verifier {vid} returned FAIL in the current phase"
     return None
+
+
+def _fail_answered_by_later_verifier(
+    conn: sqlite3.Connection, subject_id: str, failed_id: str, later_id: str,
+) -> bool:
+    """True when ``failed_id``'s FAIL reached the subject before ``later_id`` was opened."""
+    failed = conn.execute(
+        "SELECT MIN(id) AS id FROM task_events WHERE task_id = ? "
+        "AND kind = 'verifier_verdict_returned' AND json_valid(payload) "
+        "AND json_extract(payload, '$.verifier_task') = ?",
+        (subject_id, failed_id),
+    ).fetchone()
+    opened = conn.execute(
+        "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? "
+        "AND kind = 'independent_verifier_child_created' AND json_valid(payload) "
+        "AND json_extract(payload, '$.verifier_task') = ?",
+        (subject_id, later_id),
+    ).fetchone()
+    if failed is None or failed["id"] is None or opened is None or opened["id"] is None:
+        return False
+    return int(failed["id"]) < int(opened["id"])
 
 
 def finalize_stranded_verified_reviews(conn: sqlite3.Connection) -> int:
