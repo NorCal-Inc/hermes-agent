@@ -22,10 +22,13 @@
 #   pressure AND reserve sufficient      -> recycle, at most once per
 #                                           MIN_RECYCLE_INTERVAL_S (hysteresis).
 #
-# "Measured pressure" is the same predicate the health controller's
-# swap_used_over invariant uses (D1): PSI `some avg60` >= PSI_SOME_AVG60_MAX, or
-# MemAvailable under LOW_MEM_KB. The two must stay in agreement -- if one number
-# moves, move both.
+# "Measured pressure" is the pressure conjunct the health controller's
+# swap_used_over invariant uses (D1): PSI `some avg60` >= PSI_SOME_AVG60_MAX, or a
+# MemAvailable shortage. Both sides share PSI_SOME_AVG60_MAX = 10 and this 1 GiB
+# floor; the controller additionally flags below its configured
+# resource_thresholds.mem_available_mib_min (1536 MiB on this host), so it warns
+# slightly earlier than the guard escalates. Keep the two numbers in step: the
+# guard must never be the more permissive one about a *recycle*.
 #
 # Test hooks (never active in production: the systemd unit passes no arguments):
 #   --dry-run       decide and log, never swapoff/swapon, never emit an event
