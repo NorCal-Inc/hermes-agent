@@ -794,7 +794,29 @@ def _open_and_close_repair(conn, tid, error, n):
 
 
 @pytest.mark.usefixtures("_enforced_budget")
+class TestRepeatAfterLesson:
+    def test_same_failure_after_its_lesson_asks_instead_of_repairing(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _subject(conn)
+            for n in (1, 2):
+                _open_and_close_repair(conn, tid, "identical boom", n)
+            assert kb._open_auto_repair(
+                conn, tid, cause="identical boom", trigger="five_cap_test",
+            ) is None
+            assert len(kb._repair_ids_for_subject(conn, tid)) == 2
+            assert len(_events(conn, tid, "repeat_failure_escalated")) == 1
+            subject = kb.get_task(conn, tid)
+            assert (subject.status, subject.block_kind) == ("blocked", "needs_input")
+
+
 class TestFiveAttemptCap:
+    @pytest.fixture(autouse=True)
+    def _cap_in_isolation(self, monkeypatch):
+        # These drive one identical failure five times to reach the cap; the
+        # repeat-after-lesson stop (2026-12-16) would end that run first.
+        monkeypatch.setattr(
+            "hermes_cli.lesson_teeth.repeat_after_lesson", lambda *a, **k: None)
+
     def test_attempts_one_to_five_permitted_sixth_refused(self, kanban_home):
         with kb.connect_closing() as conn:
             tid = _subject(conn)
@@ -906,6 +928,13 @@ class TestFiveAttemptCap:
 
 @pytest.mark.usefixtures("_advisory_budget_local")
 class TestFiveAttemptCapIgnoresAdvisoryMode:
+    @pytest.fixture(autouse=True)
+    def _cap_in_isolation(self, monkeypatch):
+        # These drive one identical failure five times to reach the cap; the
+        # repeat-after-lesson stop (2026-12-16) would end that run first.
+        monkeypatch.setattr(
+            "hermes_cli.lesson_teeth.repeat_after_lesson", lambda *a, **k: None)
+
     def test_advisory_mode_still_enforces_cap(self, kanban_home):
         """Christopher's hard cap binds even when attempt-budget mode is advisory."""
         with kb.connect_closing() as conn:

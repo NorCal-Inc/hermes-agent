@@ -5561,6 +5561,11 @@ def _open_auto_repair(
     existing = open_repair_for_subject(conn, subject_id, exclude=exclude)
     if existing is not None:
         return existing
+    from hermes_cli import lesson_teeth
+    applied = lesson_teeth.repeat_after_lesson(conn, subject_id, cause)
+    if applied:
+        lesson_teeth.escalate_repeat(conn, subject_id, cause, applied, tuple(exclude))
+        return None
     if trigger in DEAD_STOP_TRIGGERS and _repairs_since_release(conn, subject_id):
         # Christopher 2026-11-26: Claude already had its one repair.
         dead_stop(
@@ -5616,12 +5621,7 @@ def _open_auto_repair(
     parts.append(evidence or cause_text)
     past_rules = _matching_past_rules(conn, cause_text, tenant=row["tenant"])
     if past_rules:
-        parts.append(
-            "RULES FROM PAST FIXES OF THIS KIND (follow them, or say in the "
-            "repair record why they do not apply):\n" + "\n".join(
-                f"- #{m['id']}: {str(m['lesson'])[:600]}" for m in past_rules
-            )
-        )
+        parts.insert(0, lesson_teeth.checklist(past_rules))
     parts.append(f"Error fingerprint: {fingerprint}")
     parts.append(
         f"Repair attempt {attempt} for {subject_id} (attempt {attempt} of a "
@@ -5809,7 +5809,9 @@ def supersede_auto_repair(
         exclude=(repair_id,),
     )
     if new_id is None:
-        if is_dead_stopped(conn, subject_id):
+        if is_dead_stopped(conn, subject_id) or _latest_event_payload(
+            conn, subject_id, "repeat_failure_escalated",
+        ) and open_repair_for_subject(conn, subject_id) is None:
             return subject_id
         if not block_loop_repair_pending(conn, subject_id):
             if _repair_deferred_at_cap(conn, subject_id):
@@ -7138,10 +7140,14 @@ def run_observation_cycle(
     """
     now = int(time.time()) if now is None else int(now)
     ticks: list[ObservationTick] = []
+    from hermes_cli import lesson_teeth
     for timer in due_observation_timers(conn, now=now):
+        if lesson_teeth.ticking_suppressed(conn, timer.task_id):
+            continue
         tick = emit_observation_tick(conn, timer.id, now=now)
         if tick is not None:
             ticks.append(tick)
+            lesson_teeth.enforce_tick_limit(conn, timer.id, timer.task_id)
     return ticks
 
 
@@ -10104,6 +10110,9 @@ def claim_task(
             if "execution_effects" not in str(exc):
                 raise
         claimed = get_task(conn, task_id)
+    with contextlib.suppress(Exception):
+        from hermes_cli import lesson_teeth
+        lesson_teeth.record_applied(conn, task_id)
     _fire_task_hook("kanban_task_claimed", claimed, task_id, run_id)
     # Production ledger projection (post-commit, best-effort). See
     # _sync_production_ledger docstring — this closes the gap identified in
@@ -20313,6 +20322,13 @@ def build_worker_context(
             lines.append(_ctx_cap(c.body, _CTX_MAX_COMMENT_BYTES))
         lines.append("")
 
+    from hermes_cli import lesson_teeth
+    if not any(lesson_teeth.CHECKLIST_HEADER in l for l in body_section) and not (
+        lesson_teeth.CHECKLIST_HEADER in (task.body or "")
+    ):
+        steps = lesson_teeth.checklist(lesson_teeth.retry_lessons(conn, task_id))
+        if steps:
+            lines.extend([steps, ""])
     lines.extend(body_section)
 
     # Lessons are deliberately NOT loaded here.
