@@ -15939,10 +15939,18 @@ def _block_task_core(
                     raise ValueError("a task cannot depend on itself")
                 if _would_cycle(conn, pid, task_id):
                     raise ValueError(f"linking {pid} -> {task_id} would create a cycle")
-        wait_open = any(
-            _task_status(conn, pid) not in ("done", "archived") for pid in waiting_on
-        )
-        if kind == "dependency" and not wait_open and _parents_satisfied(conn, task_id):
+        # Link the named parents first (same transaction) so the re-kind check
+        # below sees them as ordinary parents. ``_link`` is a raw insert; the
+        # "child is already running" refusal lives only in ``link_tasks``.
+        new_links = []
+        for pid in waiting_on:
+            if conn.execute(
+                "SELECT 1 FROM task_links WHERE parent_id=? AND child_id=?",
+                (pid, task_id),
+            ).fetchone() is None:
+                new_links.append(pid)
+            _link(conn, pid, task_id)
+        if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
         prev_recurrences = int(_row_get(cur_row, "block_recurrences") or 0)
@@ -16002,11 +16010,13 @@ def _block_task_core(
             sql += " AND current_run_id = ?"
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
+            for pid in new_links:
+                conn.execute(
+                    "DELETE FROM task_links WHERE parent_id=? AND child_id=?",
+                    (pid, task_id),
+                )
             return False
-        # The card has left ``running``: link the parents it waits on now
-        # (``link_tasks`` refuses a running child), inside this transaction.
         for pid in waiting_on:
-            _link(conn, pid, task_id)
             _append_event(conn, task_id, "linked", {"parent": pid, "child": task_id})
         if waiting_on:
             _inherit_notify_subs(conn, task_id, tuple(waiting_on))
