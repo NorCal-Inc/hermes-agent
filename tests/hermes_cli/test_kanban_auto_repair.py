@@ -998,3 +998,107 @@ class TestFailedCheckReopensSameCardOnce:
             _run_verifier(conn, tid, _FAIL)
             assert not _events(conn, tid, "verification_failed_reopened")
             assert _open_repair(conn, tid) is not None
+
+
+class TestLessonDedupeAtCapture:
+    def _repair(self, conn, error, tenant=None):
+        tid = _running_task(conn)
+        if tenant:
+            conn.execute("UPDATE tasks SET tenant = ? WHERE id = ?", (tenant, tid))
+            conn.commit()
+        kb._record_task_failure(conn, tid, error, outcome="crashed", failure_limit=1)
+        return tid, kb.open_repair_for_subject(conn, tid)
+
+    def _rows(self, conn):
+        return conn.execute(
+            "SELECT id, tenant FROM task_lessons WHERE retired_at IS NULL"
+        ).fetchall()
+
+    def test_same_lesson_twice_one_row_one_event_gate_passes(self, kanban_home):
+        with kb.connect_closing() as conn:
+            t1, _r1 = self._repair(conn, "boom one")
+            t2, r2 = self._repair(conn, "boom two")
+            kb.record_auto_repair(conn, t1, root_cause="r", change="c1", check="k", lesson=_RULE)
+            kb.record_auto_repair(conn, t2, root_cause="r", change="c2", check="k", lesson=_RULE)
+            rows = self._rows(conn)
+            assert len(rows) == 1
+            ev = _events(conn, r2, "lesson_reinforced")
+            assert len(ev) == 1
+            assert ev[0].payload["lesson_id"] == rows[0]["id"]
+            assert ev[0].payload["repair_id"] == r2
+            assert kb._record_repair_lesson(conn, r2, _RULE, None) == rows[0]["id"]
+            ok, _ = kb.auto_repair_gate(conn, t2)
+            assert ok
+
+    def test_distinct_lesson_still_inserts(self, kanban_home):
+        other = ("When the database migration times out on startup, do raise the "
+                 "busy timeout first, because writers starved the schema lock.")
+        with kb.connect_closing() as conn:
+            t1, _ = self._repair(conn, "boom one")
+            t2, _ = self._repair(conn, "totally different failure xyz")
+            kb.record_auto_repair(conn, t1, root_cause="r", change="c1", check="k", lesson=_RULE)
+            kb.record_auto_repair(conn, t2, root_cause="r", change="c2", check="k", lesson=other)
+            assert len(self._rows(conn)) == 2
+
+    def test_tenant_copied_and_dedupe_is_per_tenant(self, kanban_home):
+        with kb.connect_closing() as conn:
+            t1, _ = self._repair(conn, "boom one", tenant="acme")
+            t2, _ = self._repair(conn, "boom two", tenant="other")
+            kb.record_auto_repair(conn, t1, root_cause="r", change="c1", check="k", lesson=_RULE)
+            kb.record_auto_repair(conn, t2, root_cause="r", change="c2", check="k", lesson=_RULE)
+            assert sorted(r["tenant"] for r in self._rows(conn)) == ["acme", "other"]
+
+
+def _task_with_runs(conn, outcomes):
+    tid = kb.create_task(conn, title="runs history", assignee="default")
+    t = 1_000_000
+    for out in outcomes:
+        conn.execute(
+            "INSERT INTO task_runs (task_id, status, started_at, ended_at, outcome) "
+            "VALUES (?, 'done', ?, ?, ?)", (tid, t, t + 1, out),
+        )
+        t += 10
+    conn.commit()
+    return tid
+
+
+class TestSupersededCrashRepairSkipped:
+    @pytest.mark.parametrize("outcomes", [["crashed", "blocked"], ["crashed", "completed"]])
+    @pytest.mark.parametrize("trigger", ["crashed", "stall_watchdog"])
+    def test_later_nonfailure_run_skips_repair(self, kanban_home, outcomes, trigger):
+        with kb.connect_closing() as conn:
+            tid = _task_with_runs(conn, outcomes)
+            assert kb._open_auto_repair(conn, tid, cause="boom", trigger=trigger) is None
+            assert kb._open_auto_repair(conn, tid, cause="boom", trigger=trigger) is None
+            assert len(_events(conn, tid, "repair_skipped_superseded_crash")) == 1
+            assert _events(conn, tid, "repair_started") == []
+
+    def test_crash_after_block_still_opens_repair(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = _task_with_runs(conn, ["blocked", "crashed"])
+            rid = kb._open_auto_repair(conn, tid, cause="boom", trigger="crashed")
+            assert rid is not None
+            assert _events(conn, tid, "repair_skipped_superseded_crash") == []
+
+
+@pytest.mark.usefixtures("_advisory_budget")
+class TestRepairAttachmentsCarried:
+    def test_attachment_carried_before_verifier_and_idempotent(self, kanban_home):
+        import hashlib
+        with kb.connect_closing() as conn:
+            tid = _subject_failed_twice(conn)
+            repair = _open_repair(conn, tid)
+            data = b"repair evidence bytes"
+            kb.store_attachment_bytes(conn, repair, "evidence.txt", data)
+            TestRepairCompletionResumesSubject._drive_repair_to_done(conn, repair)
+            subj = kb.list_attachments(conn, tid)
+            digests = [
+                hashlib.sha256(open(a.stored_path, "rb").read()).hexdigest()
+                for a in subj if Path(a.stored_path).exists()
+            ]
+            assert hashlib.sha256(data).hexdigest() in digests
+            assert len(_events(conn, tid, "repair_attachments_carried")) == 1
+            assert len(_open_verifiers(conn, tid)) == 1
+            # Double release carries nothing more.
+            assert kb._carry_repair_attachments(conn, tid, repair) == []
+            assert len(kb.list_attachments(conn, tid)) == len(subj)

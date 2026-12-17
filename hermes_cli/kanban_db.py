@@ -4905,6 +4905,42 @@ LESSON_RULE_HINT = (
 )
 
 
+LESSON_DEDUPE_OVERLAP = 0.6
+
+
+def _lesson_when_words(text: str) -> frozenset:
+    """Word set of the lesson's 'When ...' clause (up to the first comma)."""
+    t = (text or "").strip().lower()
+    i = t.find("when ")
+    if i >= 0:
+        t = t[i:]
+    t = t.split(",", 1)[0]
+    return frozenset(re.findall(r"[a-z0-9_]+", t))
+
+
+def _find_duplicate_lesson(
+    conn: sqlite3.Connection, repair_id: str, tenant: Optional[str],
+    sig: str, lesson: str,
+) -> Optional[int]:
+    """Id of an unretired repair lesson in the same tenant that says the same
+    thing (same error signature, or 'When...' clause word overlap >= 0.6)."""
+    mine = _lesson_when_words(lesson)
+    rows = conn.execute(
+        "SELECT id, lesson, error_signature FROM task_lessons "
+        "WHERE retired_at IS NULL AND created_by LIKE ? AND source_task_id != ? "
+        "AND tenant IS ? ORDER BY id",
+        (REPAIR_LESSON_CREATED_PREFIX + "%", repair_id, tenant),
+    ).fetchall()
+    for r in rows:
+        if sig and r["error_signature"] == sig:
+            return int(r["id"])
+        theirs = _lesson_when_words(str(r["lesson"] or ""))
+        union = mine | theirs
+        if union and len(mine & theirs) / len(union) >= LESSON_DEDUPE_OVERLAP:
+            return int(r["id"])
+    return None
+
+
 def _record_repair_lesson(
     conn: sqlite3.Connection, repair_id: str, lesson: str, author: Optional[str],
 ) -> Optional[int]:
@@ -4939,6 +4975,11 @@ def _record_repair_lesson(
             if trow is not None:
                 tenant = trow["tenant"]
                 cause = cause or str(trow["last_failure_error"] or "")
+        if not tenant:
+            rrow = conn.execute(
+                "SELECT tenant FROM tasks WHERE id = ?", (repair_id,),
+            ).fetchone()
+            tenant = rrow["tenant"] if rrow is not None else None
         sig = error_signature(cause) if cause else ""
         now = int(time.time())
         with write_txn(conn):
@@ -4950,6 +4991,13 @@ def _record_repair_lesson(
                 (now, author or "repair-worker", repair_id,
                  REPAIR_LESSON_CREATED_PREFIX + "%"),
             )
+            dup = _find_duplicate_lesson(conn, repair_id, tenant, sig, lesson)
+            if dup is not None:
+                _append_event(
+                    conn, repair_id, "lesson_reinforced",
+                    {"lesson_id": dup, "repair_id": repair_id},
+                )
+                return dup
             cur = conn.execute(
                 "INSERT INTO task_lessons (source_task_id, tenant, scope, "
                 "applicability, lesson, evidence, error_signature, created_by, "
