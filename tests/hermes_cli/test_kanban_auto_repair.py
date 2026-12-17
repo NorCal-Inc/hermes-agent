@@ -1048,3 +1048,45 @@ class TestLessonDedupeAtCapture:
             kb.record_auto_repair(conn, t2, root_cause="r", change="c2", check="k", lesson=_RULE)
             assert sorted(r["tenant"] for r in self._rows(conn)) == ["acme", "other"]
 
+
+
+def _seed_runs(conn, tid, outcomes):
+    for i, o in enumerate(outcomes):
+        conn.execute(
+            "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) "
+            "VALUES (?, 'done', ?, ?, ?)", (tid, o, 1000 + i, 1001 + i),
+        )
+    conn.commit()
+
+
+class TestSupersededCrashSkipped:
+    @pytest.mark.parametrize("trigger", ["crashed", "stall_watchdog"])
+    @pytest.mark.parametrize("outcomes", [["crashed", "blocked"], ["crashed", "completed"]])
+    def test_later_nonfailure_run_skips_repair(self, kanban_home, trigger, outcomes):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="x", assignee="default")
+            _seed_runs(conn, tid, outcomes)
+            assert kb._open_auto_repair(conn, tid, cause="boom", trigger=trigger) is None
+            kb._open_auto_repair(conn, tid, cause="boom", trigger=trigger)
+            assert len(_events(conn, tid, "repair_skipped_superseded_crash")) == 1
+            assert kb.open_repair_for_subject(conn, tid) is None
+
+    def test_crash_after_blocked_still_repairs(self, kanban_home):
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="x", assignee="default")
+            _seed_runs(conn, tid, ["blocked", "crashed"])
+            rid = kb._open_auto_repair(conn, tid, cause="boom", trigger="crashed")
+            assert rid is not None
+            assert not _events(conn, tid, "repair_skipped_superseded_crash")
+
+
+class TestRepairAttachmentsCarried:
+    def test_carry_is_sha_matched_and_idempotent(self, kanban_home):
+        with kb.connect_closing() as conn:
+            subj = kb.create_task(conn, title="s", assignee="default")
+            rep = kb.create_task(conn, title="r", assignee="default")
+            kb.store_attachment_bytes(conn, rep, "evidence.txt", b"proof")
+            assert kb._carry_repair_attachments(conn, subj, rep) == ["evidence.txt"]
+            assert kb._carry_repair_attachments(conn, subj, rep) == []
+            assert len(kb.list_attachments(conn, subj)) == 1
+            assert len(_events(conn, subj, "repair_attachments_carried")) == 1

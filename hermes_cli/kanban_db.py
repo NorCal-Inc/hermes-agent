@@ -5556,6 +5556,64 @@ def release_dead_stop(
     return unblock_task(conn, task_id)
 
 
+_FAILED_RUN_OUTCOMES = ("crashed", "timed_out", "spawn_failed", "gave_up", "reclaimed")
+
+
+def _crash_superseded(conn: sqlite3.Connection, subject_id: str) -> bool:
+    """True when a run that ended non-failure came after the card's latest failed run."""
+    marks = ",".join("?" * len(_FAILED_RUN_OUTCOMES))
+    try:
+        last_fail = conn.execute(
+            f"SELECT MAX(id) AS m FROM task_runs WHERE task_id = ? AND outcome IN ({marks})",
+            (subject_id, *_FAILED_RUN_OUTCOMES),
+        ).fetchone()
+        if last_fail is None or last_fail["m"] is None:
+            return False
+        later = conn.execute(
+            f"SELECT 1 FROM task_runs WHERE task_id = ? AND id > ? AND ended_at IS NOT NULL "
+            f"AND outcome IS NOT NULL AND outcome NOT IN ({marks}) LIMIT 1",
+            (subject_id, last_fail["m"], *_FAILED_RUN_OUTCOMES),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return later is not None
+
+
+def _carry_repair_attachments(
+    conn: sqlite3.Connection, subject_id: str, repair_id: str,
+) -> list[str]:
+    """Copy repair-card attachments the subject lacks (matched by sha256). Idempotent."""
+    carried: list[str] = []
+    have: set[str] = set()
+    for a in list_attachments(conn, subject_id):
+        with contextlib.suppress(OSError):
+            have.add(hashlib.sha256(Path(a.stored_path).read_bytes()).hexdigest())
+    for a in list_attachments(conn, repair_id):
+        try:
+            data = Path(a.stored_path).read_bytes()
+        except OSError:
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in have:
+            continue
+        try:
+            store_attachment_bytes(
+                conn, subject_id, a.filename, data,
+                content_type=a.content_type, uploaded_by=a.uploaded_by or "repair-carry",
+            )
+        except Exception:
+            continue
+        have.add(digest)
+        carried.append(a.filename)
+    if carried:
+        with write_txn(conn):
+            _append_event(
+                conn, subject_id, "repair_attachments_carried",
+                {"repair_id": repair_id, "files": carried},
+            )
+    return carried
+
+
 def _open_auto_repair(
     conn: sqlite3.Connection,
     subject_id: str,
@@ -5629,6 +5687,12 @@ def _open_auto_repair(
         dead_stop(
             conn, subject_id, reason=_note, trigger=trigger,
             failed_repair=next(iter(exclude), None),
+        )
+        return None
+    if trigger in ("crashed", "stall_watchdog") and _crash_superseded(conn, subject_id):
+        _emit_unless_last_identical(
+            conn, subject_id, "repair_skipped_superseded_crash",
+            {"trigger": trigger},
         )
         return None
     existing = open_repair_for_subject(conn, subject_id, exclude=exclude)
@@ -6073,6 +6137,8 @@ def _release_verifier_after_repair(
     except (ValueError, AttributeError):
         prior_fp = None
     released = bool(text) and fingerprint != prior_fp
+    if released:
+        _carry_repair_attachments(conn, subject_id, repair_id)
     with write_txn(conn):
         _append_event(
             conn, subject_id, "repair_change_recorded",
