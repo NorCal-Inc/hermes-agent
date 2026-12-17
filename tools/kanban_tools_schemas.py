@@ -198,6 +198,16 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "The others surface to a human. Omit only if none apply."
             ),
         },
+        "waiting_on": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": (
+                "With kind='dependency': task ids this card waits for. They "
+                "are linked as parents in the same step, so the card resumes "
+                "when they finish. Do not call kanban_link first (a running "
+                "card cannot be linked)."
+            ),
+        },
     },
     ["reason"],
 )

@@ -15709,6 +15709,7 @@ def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
     event_payload_extra: Optional[dict] = None,
+    waiting_on: Optional[list] = None,
 ) -> bool:
     """:func:`_block_task_core`, then carry an inherited approval decision.
 
@@ -15721,6 +15722,7 @@ def block_task(
     ok = _block_task_core(
         conn, task_id, reason=reason, kind=kind,
         expected_run_id=expected_run_id, event_payload_extra=event_payload_extra,
+        waiting_on=waiting_on,
     )
     if ok and kind == "approval_required":
         with contextlib.suppress(Exception):
@@ -15734,6 +15736,7 @@ def _block_task_core(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
     event_payload_extra: Optional[dict] = None,
+    waiting_on: Optional[list] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -15757,9 +15760,20 @@ def _block_task_core(
     "infrastructure"``: timeout, stale, lost controller) and a wait on the
     yt_source delivery queue are not the work re-blocking for the same cause
     and never count toward the loop breaker.
+
+    ``waiting_on`` (``kind='dependency'`` only) names the parent task ids the
+    card waits for. They are linked inside the block transaction, after the
+    card has left ``running`` and before the open-parent check, so the card
+    parks with a real ``task_links`` edge and ``recompute_ready`` promotes it
+    when the parent finishes. ``link_tasks`` cannot do this afterwards: it
+    refuses a child that is still ``running``. Unknown ids, self-links and
+    cycles raise ``ValueError`` and nothing is blocked.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    waiting_on = list(dict.fromkeys(str(w).strip() for w in (waiting_on or []) if str(w).strip()))
+    if waiting_on and kind != "dependency":
+        raise ValueError("waiting_on requires kind='dependency'")
     if kind == "approval_required":
         # Subscribe BEFORE the approval event is emitted. add_notify_sub starts
         # its cursor at the current max event id, so subscribing afterward would
@@ -15802,7 +15816,19 @@ def _block_task_core(
         # kind with none open would park in ``todo`` and ``recompute_ready``
         # would promote+respawn it context-free on the next tick. Re-kind to
         # ``needs_input`` so it is sticky until a human unblocks.
-        if kind == "dependency" and _parents_satisfied(conn, task_id):
+        if waiting_on:
+            missing = _missing_task_ids(conn, waiting_on)
+            if missing:
+                raise ValueError(f"unknown task(s): {', '.join(missing)}")
+            for pid in waiting_on:
+                if pid == task_id:
+                    raise ValueError("a task cannot depend on itself")
+                if _would_cycle(conn, pid, task_id):
+                    raise ValueError(f"linking {pid} -> {task_id} would create a cycle")
+        wait_open = any(
+            _task_status(conn, pid) not in ("done", "archived") for pid in waiting_on
+        )
+        if kind == "dependency" and not wait_open and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
         prev_recurrences = int(_row_get(cur_row, "block_recurrences") or 0)
@@ -15845,6 +15871,8 @@ def _block_task_core(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+        if waiting_on and not rekind_reason:
+            payload["waiting_on"] = list(waiting_on)
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -15861,6 +15889,13 @@ def _block_task_core(
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        # The card has left ``running``: link the parents it waits on now
+        # (``link_tasks`` refuses a running child), inside this transaction.
+        for pid in waiting_on:
+            _link(conn, pid, task_id)
+            _append_event(conn, task_id, "linked", {"parent": pid, "child": task_id})
+        if waiting_on:
+            _inherit_notify_subs(conn, task_id, tuple(waiting_on))
         run_id = _end_run(
             conn, task_id,
             outcome="blocked", status="blocked",
