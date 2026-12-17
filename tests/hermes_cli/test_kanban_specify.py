@@ -764,3 +764,32 @@ def test_cli_specify_tenant_filter(kanban_home, capsys):
         assert kb.get_task(conn, outside).status == "triage"
         # The inside task was promoted.
         assert kb.get_task(conn, inside).status in {"todo", "ready"}
+
+
+def test_specify_preserves_paths_and_authorization_lines(kanban_home, monkeypatch):
+    orig = "Fix thing.\nSee /home/chris/vault/Notes/x.md for context.\nFull auth given to edit."
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="rough", body=orig, triage=True)
+    import agent.auxiliary_client as aux
+
+    reply = json.dumps({"title": "T", "body": "**Goal**\nDo it."})
+    monkeypatch.setattr(aux, "call_llm", lambda *a, **k: _fake_llm_response(reply))
+    assert spec.specify_task(tid, author="claude").ok
+    with kbc.connect_closing() as conn:
+        body = kb.get_task(conn, tid).body
+    assert "## Preserved from original request" in body
+    assert "/home/chris/vault/Notes/x.md" in body
+    assert "Full auth given to edit." in body
+
+
+def test_specify_no_preservable_lines_byte_identical(kanban_home, monkeypatch):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="rough", body="plain idea", triage=True)
+    import agent.auxiliary_client as aux
+
+    llm_body = "**Goal**\nDo it."
+    reply = json.dumps({"title": "T", "body": llm_body})
+    monkeypatch.setattr(aux, "call_llm", lambda *a, **k: _fake_llm_response(reply))
+    assert spec.specify_task(tid, author="claude").ok
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).body == llm_body

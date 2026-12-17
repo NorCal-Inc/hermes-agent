@@ -471,6 +471,33 @@ def _call_aux(verb: str, task_id: str, *, aux_task: str, system: str, user: str,
         return "", ""
 
 
+_PRESERVE_HEADING = "## Preserved from original request"
+_PRESERVE_LINE_RE = re.compile(
+    r"(?:/home/|~/|full\s+auth|authoriz|approved)", re.IGNORECASE
+)
+
+
+def _preserve_original_lines(
+    original: Optional[str], new_body: Optional[str]
+) -> Optional[str]:
+    """Re-append original-body lines holding absolute paths or authorization
+    phrases that the rewritten body lost (lesson #2003). No-op (returns
+    ``new_body`` unchanged) when nothing was lost."""
+    if not original or new_body is None:
+        return new_body
+    present = {ln.strip() for ln in new_body.splitlines()}
+    lost: list[str] = []
+    for ln in original.splitlines():
+        t = ln.strip()
+        if not t or t in present or t in lost:
+            continue
+        if _PRESERVE_LINE_RE.search(t) and t not in new_body:
+            lost.append(t)
+    if not lost:
+        return new_body
+    return new_body.rstrip("\n") + "\n\n" + _PRESERVE_HEADING + "\n" + "\n".join(lost) + "\n"
+
+
 def specify_task(
     task_id: str,
     *,
@@ -510,6 +537,7 @@ def specify_task(
     # prompt above. See the module-level comment near
     # ``_strip_unmeetable_acceptance_criteria`` for the full rationale.
     new_body, stripped = _strip_unmeetable_acceptance_criteria(new_body, task_id)
+    new_body = _preserve_original_lines(getattr(task, "body", None), new_body)
 
     with kbc.connect_closing() as conn:
         ok = kb.specify_triage_task(
