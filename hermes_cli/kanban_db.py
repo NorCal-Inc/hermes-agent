@@ -16133,6 +16133,80 @@ def _materialize_review_evidence(
     )
 
 
+def _artifact_fingerprints(paths: list[str]) -> list[dict]:
+    """``{path, sha256, size}`` per readable regular file; unreadable paths are skipped.
+
+    Measurement only (lesson #1933): never raises, never gates anything.
+    """
+    out: list[dict] = []
+    for raw in paths:
+        try:
+            p = Path(raw).expanduser()
+            if not p.is_file():
+                continue
+            h = hashlib.sha256()
+            size = 0
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+                    size += len(chunk)
+            out.append({"path": raw, "sha256": h.hexdigest(), "size": size})
+        except OSError:
+            continue
+    return out
+
+
+def _report_artifact_drift(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int],
+) -> None:
+    """Re-hash the artifacts recorded on the latest ``review_requested``; on a
+    change log one ``artifact_changed_during_verification`` event + comment.
+
+    Non-blocking by design: swallows every failure and never alters a verdict.
+    Call inside the verdict's write transaction.
+    """
+    try:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? "
+            "AND kind = 'review_requested' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None or not row["payload"]:
+            return
+        recorded = (json.loads(row["payload"]) or {}).get("artifact_fingerprints")
+        if not isinstance(recorded, list) or not recorded:
+            return
+        changes = []
+        for old in recorded:
+            if not isinstance(old, dict) or not old.get("path"):
+                continue
+            new = _artifact_fingerprints([old["path"]])
+            new_sha = new[0]["sha256"] if new else None
+            if new_sha != old.get("sha256"):
+                changes.append({
+                    "path": old["path"], "old_sha256": old.get("sha256"),
+                    "new_sha256": new_sha,
+                    "old_size": old.get("size"),
+                    "new_size": new[0]["size"] if new else None,
+                })
+        if not changes:
+            return
+        _append_event(
+            conn, task_id, "artifact_changed_during_verification",
+            {"artifacts": changes}, run_id=run_id,
+        )
+        add_comment(
+            conn, task_id, "hermes:artifact-drift",
+            "Artifact changed between review handoff and verdict (verdict unaffected): "
+            + "; ".join(
+                f"{c['path']} {str(c['old_sha256'])[:12]} -> {str(c['new_sha256'])[:12]}"
+                for c in changes
+            ),
+        )
+    except Exception:
+        logger.debug("artifact drift check failed for %s", task_id, exc_info=True)
+
+
 def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
@@ -16373,6 +16447,9 @@ def request_review(
             staged = _cleaned_artifact_paths(metadata)
             if staged:
                 payload["artifacts"] = staged
+                fingerprints = _artifact_fingerprints(staged)
+                if fingerprints:
+                    payload["artifact_fingerprints"] = fingerprints
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
     except Exception:
         if staged_copies:
@@ -17176,6 +17253,7 @@ def record_verification(
                 "one takes --reason and ordinary evidence"
             )
 
+        _report_artifact_drift(conn, task_id, phase_run_id)
         state = VERIFICATION_VERIFIED if passed else VERIFICATION_FAILED
         verdict_evidence = evidence
         if proof_id is not None:
