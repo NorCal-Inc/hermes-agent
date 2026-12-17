@@ -122,3 +122,21 @@ def test_release_does_not_lift_the_five_attempt_cap(kanban_home, monkeypatch):
         assert kb._open_auto_repair(conn, tid, cause="c", trigger="verification_failed") is None
         assert kb._repair_ids_for_subject(conn, tid) == [first]
         assert base._events(conn, tid, "repair_deferred_pending_recurrence")
+
+
+def test_repair_card_never_gets_its_own_repair(kanban_home):
+    """Christopher 2026-12-17: repair-of-repair is refused on every trigger;
+    the repair card is parked and the root incident is told."""
+    with kb.connect_closing() as conn:
+        tid = _subject(conn)
+        first = kb._open_auto_repair(conn, tid, cause="a", trigger="verification_failed")
+        assert first is not None
+        before = conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+        out = kb._open_auto_repair(
+            conn, first, cause="repair itself broke", trigger="stalled",
+        )
+        assert out is None
+        assert conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"] <= before
+        assert kb.is_dead_stopped(conn, first) or kb.get_task(conn, first).status == "archived"
+        assert base._events(conn, first, "repair_of_repair_refused")
+        assert kb._repair_ids_for_subject(conn, first) == []

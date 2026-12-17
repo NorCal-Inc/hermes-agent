@@ -5558,6 +5558,31 @@ def _open_auto_repair(
             },
         )
         return None
+    # Christopher 2026-12-17 (Lauren Tan principles, Muse task 51): a repair
+    # card may never spawn a repair of itself, on ANY lane. The chain stops,
+    # the repair card is parked (dead stop), and the root incident is told.
+    _repaired = relation_targets(conn, subject_id, RELATION_REPAIRS)
+    if _repaired:
+        _root, _ = _incident_repair_count(conn, subject_id)
+        _note = (
+            f"REPAIR-OF-REPAIR REFUSED: repair card {subject_id} failed "
+            f"({trigger or 'failure'}); a repair card never gets its own "
+            f"repair. Parked, not retried. Root incident: {_root}. "
+            f"Finding: {(cause or '').strip()[:400]}"
+        )
+        _emit_unless_last_identical(
+            conn, subject_id, "repair_of_repair_refused",
+            {"root": _root, "trigger": trigger},
+        )
+        if _root != subject_id:
+            with contextlib.suppress(Exception):
+                with write_txn(conn):
+                    add_comment(conn, _root, "recovery-lane", _note)
+        dead_stop(
+            conn, subject_id, reason=_note, trigger=trigger,
+            failed_repair=next(iter(exclude), None),
+        )
+        return None
     existing = open_repair_for_subject(conn, subject_id, exclude=exclude)
     if existing is not None:
         return existing
@@ -12558,7 +12583,8 @@ def _ensure_independent_verifier_child(
                 f"its own work, so this card carries the verdict instead.\n\n"
                 f"Review the subject task body and its evidence against every explicit "
                 f"requirement / acceptance criterion. {acceptance_brief}"
-                f"Finish with `VERDICT: PASS`, `VERDICT: FAIL` or `VERDICT: BLOCKER` "
+                f"Finish with `{_verifier_marker_for_lane(lane)}: PASS` or "
+                f"`{_verifier_marker_for_lane(lane)}: FAIL` "
                 f"on its own anchored line; the verdict is returned automatically."
                 f"{regression_brief}"
                 f"{launch_board_gate.verifier_brief(subject_row['title'] if subject_row else None)}"
@@ -12707,6 +12733,11 @@ def swap_verifier_lane_once(
             },
         )
     return new_child
+
+
+def _verifier_marker_for_lane(lane) -> str:
+    """Single verdict marker a verifier card demands (one marker, not two)."""
+    return "CLAUDE_VERDICT" if lane == EXECUTOR_LANE_CLAUDE_VERIFY else "ATLAS_VERDICT"
 
 
 VERIFIER_VERDICT_PASS = "PASS"
@@ -13166,6 +13197,27 @@ def _return_verifier_verdict_to_subjects(
                 f"written; this task stays in verification and needs a "
                 f"governance decision."
             )
+            if verdict is None:
+                # Lessons #1856/#1398: "unreadable" is not "corrupted". Say
+                # what was found and the cheap next step, so the reader opens
+                # the full write-up instead of re-dispatching blindly.
+                labels = sorted({
+                    m.group(1).upper()
+                    for t in (summary, result) if t
+                    for m in _VERIFIER_VERDICT_RE.finditer(str(t))
+                })
+                note += (
+                    f" Verdict labels found: {', '.join(labels) or 'none'}. "
+                    "Read the verifier's full write-up first (it is usually "
+                    "only the anchored lines that disagree, not the finding). "
+                    "If the substance is unambiguously non-PASS, record it with "
+                    f"`hermes kanban verify {subject_id} --fail --verifier "
+                    f"{verifier_identity} --reason <verbatim blocking defects>` "
+                    "instead of re-dispatching; dispatch a fresh independent "
+                    "verification only if the write-up is genuinely incoherent. "
+                    "If the subject's history already has repair_started/"
+                    "dead_stop, a DEAD_STOP park is the rule working, not a bug."
+                )
             if verdict == VERIFIER_VERDICT_BLOCKER:
                 # Lesson #1972: a BLOCKER on a no-change proof with no baseline
                 # snapshot must not be requeued unchanged. If the subject goal
@@ -14374,6 +14426,48 @@ def resolve_stale_gauntlet_dispositions(
                     )
                 routed.append(task_id)
                 continue
+        # Task 27 (2026-12-15): a failed-verification card whose automatic
+        # repair was refused by the control-plane admission gate has no
+        # repair, no verifier and no owner, so it just re-alerts daily. The
+        # gate is NOT bypassed here; instead the refusal is escalated ONCE
+        # per refusal as a durable disposition so it is visible and owned.
+        refused = conn.execute(
+            "SELECT id FROM task_events WHERE task_id = ? "
+            "AND kind = 'repair_start_failed' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if refused is not None:
+            already = conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? "
+                "AND kind = 'gauntlet_stale_disposition' AND id > ? "
+                "AND payload LIKE '%repair_refused_escalated%' LIMIT 1",
+                (task_id, int(refused["id"])),
+            ).fetchone()
+            vs = conn.execute(
+                "SELECT verification_state FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if (
+                already is None
+                and vs is not None
+                and vs["verification_state"] == VERIFICATION_FAILED
+            ):
+                with write_txn(conn):
+                    _append_event(
+                        conn, task_id, "gauntlet_stale_disposition",
+                        {
+                            "action": "repair_refused_escalated",
+                            "refused_event_id": int(refused["id"]),
+                            "detected_at": now_ts,
+                            "source": "stale_supervision",
+                            "detail": (
+                                "verification failed and the automatic "
+                                "repair was refused by control-plane "
+                                "admission; needs operator:/defect: "
+                                "authority or a manual repair card"
+                            ),
+                        },
+                    )
         unresolved.append(task_id)
 
     return {
@@ -18565,7 +18659,9 @@ def _resolve_task_approval_one(
     return unblock_task(conn, task_id)
 
 
-_UNCHANGED_REQUEUE_CLEARING_EVENTS = ("repair_recorded", "loop_repair_recorded")
+_UNCHANGED_REQUEUE_CLEARING_EVENTS = (
+    "repair_recorded", "loop_repair_recorded", "requeue_cleared",
+)
 
 
 def _latest_blocker_event(conn: sqlite3.Connection, task_id: str):
@@ -18622,14 +18718,17 @@ def _baseline_valid(payload, blocker_id: int, conn=None, task_id=None,
         ).fetchone()["m"]
         if prev != snap["last_event_id"]:
             return False
+        # Any event other than another baseline or a guard refusal makes the
+        # snapshot stale; the status can then no longer be checked against
+        # recorded state, so it must be recaptured (no forged-status loophole).
         later = conn.execute(
             "SELECT 1 FROM task_events WHERE task_id = ? AND id > ? "
-            "AND kind != 'baseline_captured' LIMIT 1",
+            "AND kind NOT IN ('baseline_captured', 'execution_refused') LIMIT 1",
             (task_id, baseline_event_id),
         ).fetchone()
-        if later is None and _task_status(conn, task_id) != snap["task_status"]:
+        if later is not None:
             return False
-        return True
+        return _task_status(conn, task_id) == snap["task_status"]
     return conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND id = ?",
         (task_id, snap["last_event_id"]),
@@ -18680,6 +18779,12 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                            "detail": "reconcile-overtaken or capture baseline first",
                            "source": "unblock_task"})
             return False
+        _blk = _latest_blocker_event(conn, task_id)
+        if _blk is not None and '"requeue_unchanged_forbidden"' in (_blk["payload"] or ""):
+            # Guard passed (repair or valid baseline): record the clearance so a
+            # later claim is not re-refused on a now-stale baseline snapshot.
+            _append_event(conn, task_id, "requeue_cleared",
+                          {"blocker_event_id": _blk["id"]})
         loop_ok, loop_reason = validation_loop_entry_valid(conn, task_id)
         if not loop_ok:
             _append_event(conn, task_id, "execution_refused",
@@ -19057,8 +19162,23 @@ def specify_triage_task(
     return True
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    signal_fn=None,
+    reap_workspace: bool = False,
+) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
+
+    Archiving is a metadata transition and preserves task workspace content by
+    default.  ``hermes kanban attach-rm`` only operates on an ARCHIVED card, so
+    the old unconditional workspace cleanup turned an approved attachment
+    removal into deletion of the card's ``workspaces/<task_id>/`` directory and
+    every file in it (t_376cd983 / INC-2026-12-02-PROP).  Reaping is now an
+    explicit opt-in: pass ``reap_workspace=True`` (CLI ``--reap-workspace``).
+    ``hermes kanban gc`` remains the separate explicit archived-workspace
+    reaper.
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
     own archive — it kept executing (and pushing work) against a task nothing
@@ -19103,8 +19223,12 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     # archived card stayed Blocked/FAILED on the dashboard forever and kept
     # tripping the hourly email-task Telegram watch (2026-10-12).
     _sync_production_ledger(conn, task_id, status="archived", phase="archive")
-    # Reap the workspace on archive too (never-completed tasks kept it forever).
-    _cleanup_workspace(conn, task_id)
+    # Archiving must not delete task workspace content (t_376cd983). Workspace
+    # reaping is opt-in via reap_workspace=True / CLI --reap-workspace; the
+    # default leaves the workspace on disk for inspection/recovery and for the
+    # explicit gc reaper.
+    if reap_workspace:
+        _cleanup_workspace(conn, task_id)
     return True
 
 
