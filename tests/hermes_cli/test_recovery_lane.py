@@ -1243,6 +1243,27 @@ def test_direct_executor_context_is_bounded(kanban_home):
     assert len(recovery_lane._build_claude_task_prompt(task, ctx)) < 125_000
 
 
+def test_direct_executor_context_calls_out_comments_posted_after_run_start(kanban_home):
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(
+            conn, title="live", assignee="default", body="body",
+            executor_lane=kb.EXECUTOR_LANE_CLAUDE,
+        )
+        assert kb.claim_task(conn, tid)
+        task = kb.get_task(conn, tid)
+        started = conn.execute(
+            "SELECT started_at FROM task_runs WHERE id=?", (task.current_run_id,)).fetchone()[0]
+        for body, ts in (("BEFORE-RUN-NOTE", started - 50), ("AFTER-RUN-NOTE", started + 45)):
+            conn.execute(
+                "INSERT INTO task_comments (task_id, author, body, created_at) "
+                "VALUES (?, 'christopher', ?, ?)", (tid, body, ts))
+        conn.commit()
+        section = recovery_lane._comments_since_run_start(conn, task)
+    assert "AFTER-RUN-NOTE" in section
+    assert "BEFORE-RUN-NOTE" not in section
+    assert "since this run started (1)" in section
+
+
 def test_verifier_context_names_subject_workspace_as_readonly_target_distinct_from_scratch(
     kanban_home, tmp_path,
 ):
@@ -1321,3 +1342,23 @@ def test_real_failed_verifier_finding_reaches_next_direct_launch(kanban_home, mo
     assert "UNRELATED-CARD-TITLE" not in prompt
     assert len(prompt) < 120_000
     assert long_tail not in prompt
+
+
+def test_recovery_gate_output_includes_comments_posted_after_run_start(kanban_home):
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(
+            conn, title="rec", assignee="default", body="body",
+            executor_lane=kb.EXECUTOR_LANE_CLAUDE,
+        )
+        assert kb.claim_task(conn, tid)
+        task = kb.get_task(conn, tid)
+        started = conn.execute(
+            "SELECT started_at FROM task_runs WHERE id=?", (task.current_run_id,)).fetchone()[0]
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) "
+            "VALUES (?, 'christopher', 'GATE-AFTER-NOTE', ?)", (tid, started + 45))
+        conn.commit()
+        gate = recovery_lane._gate_with_comments(
+            conn, task, recovery_lane.GateResult(False, 1, "gate said no"))
+    assert "gate said no" in gate.evidence
+    assert "GATE-AFTER-NOTE" in gate.evidence

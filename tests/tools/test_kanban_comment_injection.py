@@ -191,3 +191,70 @@ def test_skips_own_authored_comments_without_env_profile(worker_home, monkeypatc
     _unthrottle()
     assert kt.inject_new_comments_from_env(agent) is False
     assert agent.steers == []
+
+
+def _make_run(tid, started_at):
+    conn = kbc.connect()
+    try:
+        cur = conn.execute(
+            "INSERT INTO task_runs (task_id, status, started_at) VALUES (?, 'running', ?)",
+            (tid, started_at),
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def _comment_at(tid, body, created_at):
+    conn = kbc.connect()
+    try:
+        # Raw INSERT: comments are append-only, so created_at can't be edited afterwards.
+        conn.execute(
+            "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'desktop', ?, ?)",
+            (tid, body, created_at),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_watermark_seeded_at_run_start_injects_early_comment(worker_home, monkeypatch):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="early comment")
+    finally:
+        conn.close()
+    run_id = _make_run(tid, 1000)
+    _comment_at(tid, "before the run", 900)
+    _comment_at(tid, "early owner comment", 1045)
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    monkeypatch.setenv("HERMES_PROFILE", "worker-bot")
+    agent = FakeAgent()
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is True  # first poll injects
+    assert len(agent.steers) == 1
+    assert "early owner comment" in agent.steers[0]
+    assert "before the run" not in agent.steers[0]
+
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is False  # not re-injected
+    assert len(agent.steers) == 1
+
+
+def test_run_id_unknown_falls_back_to_skip_history(worker_home, monkeypatch):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="fallback")
+    finally:
+        conn.close()
+    _comment_at(tid, "old", 1045)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "999999")
+    agent = FakeAgent()
+    _unthrottle()
+    assert kt.inject_new_comments_from_env(agent) is False
+    assert agent.steers == []

@@ -781,6 +781,20 @@ _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
 
 
+def _run_started_at_from_env() -> Optional[int]:
+    """``task_runs.started_at`` for ``HERMES_KANBAN_RUN_ID``; None if unavailable."""
+    rid = os.environ.get("HERMES_KANBAN_RUN_ID")
+    if not rid:
+        return None
+    try:
+        with _board(None, quiet_close=True) as (_kb, conn):
+            row = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (int(rid),)).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+    except Exception:
+        logger.debug("comment-inject: run start lookup failed", exc_info=True)
+        return None
+
+
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
     steer was injected; never raises. Own comments (``_persisted_identity``) are skipped."""
@@ -801,8 +815,18 @@ def inject_new_comments_from_env(agent: Any) -> bool:
         logger.debug("comment-inject: bridge failed", exc_info=True)
         return False
     if seen is None:
-        _comment_watermark[tid] = max((c.id for c in rows), default=0)
-    if seen is None or not rows:
+        # Seed at the run start, not "now": comments posted after the run began but before
+        # this first poll were never in the context and must still be injected (#1861).
+        # Falls back to the old behaviour (skip all history) when the run start is unknown.
+        started = _run_started_at_from_env()
+        if started is not None:
+            seen = max((c.id for c in rows if (c.created_at or 0) <= started), default=0)
+            _comment_watermark[tid] = seen
+            rows = [c for c in rows if c.id > seen]
+        else:
+            _comment_watermark[tid] = max((c.id for c in rows), default=0)
+            return False
+    if not rows:
         return False
     # Advance past everything read (including our own notes) so nothing is re-injected.
     _comment_watermark[tid] = max(c.id for c in rows)

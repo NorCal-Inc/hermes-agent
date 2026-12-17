@@ -220,7 +220,33 @@ def _task_context(conn, task: kb.Task) -> str:
     sections that reach into other cards.
     """
     try:
-        return kb.build_worker_context(conn, task.id, isolated=True).strip()
+        ctx = kb.build_worker_context(conn, task.id, isolated=True).strip()
+    except Exception:
+        return ""
+    return "\n\n".join(p for p in (ctx, _comments_since_run_start(conn, task)) if p)
+
+
+def _comments_since_run_start(conn, task: kb.Task) -> str:
+    """Operator comments posted after this run started, called out explicitly (#1861).
+
+    The Claude lane has no live steer channel, so a comment that landed between
+    run start and prompt build is surfaced here instead of being lost. Read-only;
+    returns "" on any doubt.
+    """
+    try:
+        run_id = getattr(task, "current_run_id", None)
+        if not run_id:
+            return ""
+        row = conn.execute("SELECT started_at FROM task_runs WHERE id = ?", (int(run_id),)).fetchone()
+        if not row or row[0] is None:
+            return ""
+        newer = [c for c in kb.list_comments(conn, task.id) if (c.created_at or 0) > int(row[0])][-_SUBJECT_COMMENTS:]
+        if not newer:
+            return ""
+        return "\n".join([
+            f"Comments posted since this run started ({len(newer)}) — newest operator input, take into account:",
+            *[f"[{c.author}] {_clip(c.body, _SUBJECT_COMMENT_CAP)}" for c in newer],
+        ])
     except Exception:
         return ""
 
@@ -1512,6 +1538,14 @@ def _claim_attempt(conn, task_id: str, kind: str, run_id: Optional[int]) -> bool
     return True
 
 
+def _gate_with_comments(conn, task: kb.Task, gate: GateResult) -> GateResult:
+    """Append comments posted since run start to the gate output (#1861)."""
+    section = _comments_since_run_start(conn, task)
+    if section:
+        gate.output = (gate.output or "") + "\n" + section + "\n"
+    return gate
+
+
 def run_claude_first_recovery(task_id: str) -> int:
     """Run the explicit Claude-first recovery lane without a Hermes agent loop."""
     conn = kb.connect()
@@ -1547,9 +1581,9 @@ def run_claude_first_recovery(task_id: str) -> int:
         # Always test the deterministic gate before consuming another bounded
         # executor attempt. If it is already green, close through the recovery
         # lane with gate evidence and let normal dependency promotion proceed.
-        pre_gate = _run_gate(
+        pre_gate = _gate_with_comments(conn, task, _run_gate(
             task.recovery_gate_cmd, cwd, gate_timeout, task_id=task_id,
-        )
+        ))
         if pre_gate.ok:
             return 0 if _complete(
                 conn, task_id,
@@ -1574,9 +1608,9 @@ def run_claude_first_recovery(task_id: str) -> int:
                 error="prior Claude attempt already recorded; not repeated",
             )
         )
-        claude_gate = _run_gate(
+        claude_gate = _gate_with_comments(conn, task, _run_gate(
             task.recovery_gate_cmd, cwd, gate_timeout, task_id=task_id,
-        )
+        ))
         if claude_gate.ok:
             return 0 if _complete(
                 conn, task_id,
@@ -1602,9 +1636,9 @@ def run_claude_first_recovery(task_id: str) -> int:
                 error="prior Codex attempt already recorded; not repeated",
             )
         )
-        codex_gate = _run_gate(
+        codex_gate = _gate_with_comments(conn, task, _run_gate(
             task.recovery_gate_cmd, cwd, gate_timeout, task_id=task_id,
-        )
+        ))
         if codex_gate.ok:
             return 0 if _complete(
                 conn, task_id,
