@@ -15939,9 +15939,25 @@ def _block_task_core(
                     raise ValueError("a task cannot depend on itself")
                 if _would_cycle(conn, pid, task_id):
                     raise ValueError(f"linking {pid} -> {task_id} would create a cycle")
-        # Link the named parents first (same transaction) so the re-kind check
-        # below sees them as ordinary parents. ``_link`` is a raw insert; the
-        # "child is already running" refusal lives only in ``link_tasks``.
+        # Leave ``running`` first (same transaction, invisible until commit),
+        # then link the named parents, then run the re-kind check below on the
+        # real link graph. ``_link`` is a raw insert; the "child is already
+        # running" refusal lives only in ``link_tasks``. The final UPDATE below
+        # sets the real status/kind once the re-kind outcome is known.
+        left_running = False
+        if waiting_on:
+            pre_sql = (
+                "UPDATE tasks SET status = 'todo', claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, block_kind = 'dependency' "
+                "WHERE id = ? AND status IN ('running', 'ready')"
+            )
+            pre_params: tuple = (task_id,)
+            if expected_run_id is not None:
+                pre_sql += " AND current_run_id = ?"
+                pre_params = (*pre_params, int(expected_run_id))
+            if conn.execute(pre_sql, pre_params).rowcount != 1:
+                return False
+            left_running = True
         new_links = []
         for pid in waiting_on:
             if conn.execute(
@@ -15996,6 +16012,15 @@ def _block_task_core(
         if waiting_on and not rekind_reason:
             payload["waiting_on"] = list(waiting_on)
         sql = f"""
+                UPDATE tasks
+                   SET status        = '{new_status}',
+                       claim_lock    = NULL,
+                       claim_expires = NULL,
+                       worker_pid    = NULL,
+                       {set_sql}
+                 WHERE id = ?
+                   AND status IN ('running', 'ready', 'todo')
+                """ if left_running else f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
                        claim_lock    = NULL,
