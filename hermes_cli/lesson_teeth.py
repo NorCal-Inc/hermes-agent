@@ -146,7 +146,7 @@ def _ask_block(conn, task_id: str, question: str, comment: str, kind: str, paylo
 
 def escalate_repeat(conn, subject_id: str, cause: str, lessons: list,
                     open_repairs: tuple = ()) -> None:
-    """No new repair card: retire the failed one(s) and ask Christopher."""
+    """No new repair card: retire the failed one(s) and stop for Claude's board sweep."""
     kb = _kb()
     texts = []
     for i in lessons:
@@ -155,11 +155,11 @@ def escalate_repeat(conn, subject_id: str, cause: str, lessons: list,
     row = conn.execute("SELECT tenant FROM tasks WHERE id = ?", (subject_id,)).fetchone()
     what = "" if row["tenant"] else f" Failure: {' '.join(cause.split())[:200]}."
     question = (
-        f"Question for Christopher: card {subject_id} failed the same way again after lesson "
+        f"For Claude's board sweep: card {subject_id} failed the same way again after lesson "
         f"{', '.join(f'#{i}' for i in lessons)} was applied.{what} No new repair card was "
-        "opened. Should I try one different approach? yes/no")
+        "opened. Fix the cause a different way.")
     comment = (
-        "Escalated to Christopher instead of opening another repair card.\n\n"
+        "Stopped for Claude's board sweep instead of opening another repair card.\n\n"
         f"Failure: {cause[:1500]}\n\nLesson applied:\n" + "\n".join(texts) +
         "\n\nWhat happened anyway: the same failure fingerprint "
         f"({fingerprint(cause)}) came back.")
@@ -214,10 +214,10 @@ def enforce_tick_limit(conn, timer_id: str, task_id: str) -> bool:
     if not already_asked:
         _ask_block(
             conn, task_id,
-            f"Question for Christopher: card {task_id} was rechecked {n} times with no change "
-            "or progress, so checking stopped. Should I restart it? yes/no",
+            f"For Claude's board sweep: card {task_id} was rechecked {n} times with no change "
+            "or progress, so checking stopped. Find out why nothing moved.",
             f"Stopped ticking after {n} rechecks with no state change or progress. "
-            "Marked needs-input and raised to Christopher.",
+            "Marked needs-input for Claude's board sweep.",
             "tick_limit_escalated", {"ticks": n})
     # History is append-only, so the marker is written once, after the ask.
     with kb.write_txn(conn):

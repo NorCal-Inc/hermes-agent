@@ -6002,12 +6002,12 @@ def _is_money_or_security(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def _reopen_failed_subject_in_place(conn: sqlite3.Connection, task_id: str, findings: str) -> bool:
-    """Failed verification: send the SAME card back with the findings, once.
+    """Failed verification: send the SAME card back with the findings, up to the cap.
 
     The prior attempt, its evidence and the verdict stay in the card's own events/comments/runs.
-    First failure: reopen. Second failure on the same subject: one escalation item for Christopher
-    (this card, blocked ``needs_input``), never a repair card. Returns False (caller falls back to
-    the governed repair lane) for money/security work or a card not in review.
+    Up to REOPEN_IN_PLACE_ATTEMPT_CAP failures: reopen. The next failure on the same subject stops
+    this card (blocked ``needs_input``) for Claude's board sweep, never a repair card.
+    Returns False (caller falls back to the governed repair lane) for money/security work or a card not in review.
     """
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None or row["status"] != "review" or _is_money_or_security(conn, task_id):
@@ -6019,8 +6019,8 @@ def _reopen_failed_subject_in_place(conn: sqlite3.Connection, task_id: str, find
     escalate = fails >= REOPEN_IN_PLACE_ATTEMPT_CAP
     add_comment(
         conn, task_id, "verifier",
-        ("Independent verification FAILED a second time on this same subject. Escalated to Christopher "
-         "as this single item; no repair card was opened.\n\n" if escalate else
+        (f"Independent verification FAILED {fails + 1} times on this same subject. Stopped here for "
+         "Claude's board sweep; no repair card was opened.\n\n" if escalate else
          "Independent verification FAILED. Fix these findings on this same card, then request review "
          f"again (reopen {fails + 1} of {REOPEN_IN_PLACE_ATTEMPT_CAP}):\n\n") + findings[:4000],
     )
@@ -6033,8 +6033,8 @@ def _reopen_failed_subject_in_place(conn: sqlite3.Connection, task_id: str, find
     with write_txn(conn):
         _append_event(conn, task_id, "verification_failed_escalated", {"attempt": fails + 1})
     block_task(conn, task_id, kind="needs_input", reason=(
-        "Question for Christopher: verification failed twice on this subject. Findings are in this "
-        "card's comments; decide whether to change the approach, accept, or cancel."))
+        f"For Claude's board sweep: verification failed {fails + 1} times on this subject. Findings are "
+        "in this card's comments; fix the cause a different way or close it with evidence."))
     return True
 
 
