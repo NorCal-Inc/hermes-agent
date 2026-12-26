@@ -26,7 +26,10 @@ detected condition to an actionable disposition::
   stops for that fingerprint until the condition clears.
 
 No LLM is involved. Alerts and cards carry identifiers, statuses and failure
-signatures only — never task titles, bodies, or company data.
+signatures only — never task titles, bodies, or company data. The one addition
+is a failed probe's own evidence (follow-up t_71704b97): a finding whose probe
+failed records that probe's bounded argv, exit code and stderr, so the failure
+can be diagnosed later instead of guessed at.
 
 State model. ``strict`` (the default, and what an absent ``state_model`` means)
 reports GREEN or DEGRADED, and any held finding is DEGRADED -- except a finding
@@ -54,6 +57,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -174,7 +178,8 @@ class Finding:
     ``signature`` is the normalized failure fingerprint input: it must not
     contain timestamps or counters, so the same condition keeps the same
     fingerprint across cycles and a changed condition gets a new one.
-    ``detail`` carries identifiers and statuses only.
+    ``detail`` carries identifiers and statuses only, plus — when a probe
+    failed — that probe's bounded argv, exit code and stderr (t_71704b97).
     """
 
     invariant: str
@@ -255,6 +260,11 @@ class Context:
     #: Returns ``(card_id, created_new)``. ``created_new`` is False when the
     #: idempotency key already names a live card (e.g. after lost state).
     create_card: Callable[[Context, Finding, dict, str], tuple[Optional[str], bool]]
+    #: Three-value probe ``(exit_code, stdout, stderr)`` used by the checks whose
+    #: probe failure a finding must explain (t_71704b97). Optional: when None they
+    #: fall back to ``run_command`` with empty stderr, so injected two-value
+    #: runners keep working.
+    run_command_probe: Optional[Callable[[list[str], int], tuple[int, str, str]]] = None
     now: Callable[[], float] = time.time
     dry_run: bool = False
     #: F3: bounded postcondition polling after a recovery (injected for tests).
@@ -4334,11 +4344,56 @@ class ClosedCardVerificationUnresolved(Invariant):
 _WORKSPACE_TASK_RE = re.compile(r"/kanban/workspaces/(t_[0-9a-f]+)(?:/|$)")
 
 
-def _worktree_entries(ctx: Context, repo: str) -> Optional[list[dict]]:
-    """Parse ``git worktree list --porcelain`` into one dict per worktree, or None when unreadable."""
-    rc, raw = ctx.run_command(["git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain"], 30)
+#: Bounds on the failing-probe evidence a finding detail carries (t_71704b97).
+PROBE_ARGV_LIMIT = 300
+PROBE_STDERR_LIMIT = 500
+PROBE_STDOUT_LIMIT = 200
+
+
+def _one_line(value: Any, limit: int) -> str:
+    """Collapse whitespace and bound one piece of probe evidence."""
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _probe_detail(argv: list[str], rc: int, stderr: str, **ids: str) -> dict:
+    """Evidence for one failed probe: its arguments, exit code and stderr (t_71704b97).
+
+    A finding that says a probe failed has to carry the probe's own evidence, or
+    the next reader is left guessing: the ``worktree_unreadable`` finding for
+    t_c74fb1e5 recorded only ``branch``, so nobody could tell the controller's
+    probe timed out (rc 124, exception text in stderr) from git refusing. All
+    values are bounded strings, so the detail stays a small identifier block and
+    the fingerprint (invariant|subject|signature) is unchanged.
+    """
+    detail = {str(key): str(value) for key, value in ids.items()}
+    detail["probe_argv"] = _one_line(shlex.join([str(arg) for arg in argv]), PROBE_ARGV_LIMIT)
+    detail["probe_exit_code"] = str(rc)
+    detail["probe_stderr"] = _one_line(stderr, PROBE_STDERR_LIMIT)
+    return detail
+
+
+def _run_probe(ctx: Context, argv: list[str], timeout: int) -> tuple[int, str, str]:
+    """Run one probe and return ``(exit_code, stdout, stderr)``.
+
+    Prefers ``ctx.run_command_probe`` (production wires it to ``probe_command``,
+    so stderr is real and a timeout is visible); falls back to the two-value
+    ``ctx.run_command`` with empty stderr for injected test runners.
+    """
+    probe = getattr(ctx, "run_command_probe", None) or ctx.run_command
+    result = probe(argv, timeout)
+    if len(result) == 3:
+        rc, out, err = result
+        return int(rc), out or "", err or ""
+    rc, out = result
+    return int(rc), out or "", ""
+
+
+def _worktree_entries_probe(ctx: Context, repo: str) -> tuple[Optional[list[dict]], Optional[dict]]:
+    """Parse ``git worktree list --porcelain``; on failure also the probe evidence."""
+    argv = ["git", "--no-optional-locks", "-C", repo, "worktree", "list", "--porcelain"]
+    rc, raw, err = _run_probe(ctx, argv, 30)
     if rc != 0:
-        return None
+        return None, _probe_detail(argv, rc, err)
     entries: list[dict] = []
     current: dict = {}
     for line in raw.splitlines():
@@ -4351,20 +4406,32 @@ def _worktree_entries(ctx: Context, repo: str) -> Optional[list[dict]]:
         current[key] = value if value else True
     if current:
         entries.append(current)
-    return entries
+    return entries, None
+
+
+def _worktree_entries(ctx: Context, repo: str) -> Optional[list[dict]]:
+    """Parse ``git worktree list --porcelain`` into one dict per worktree, or None when unreadable."""
+    return _worktree_entries_probe(ctx, repo)[0]
+
+
+def _worktree_merged_probe(ctx: Context, repo: str, base: str, head: str) -> tuple[Optional[bool], Optional[dict]]:
+    """True when every commit of ``head`` is in ``base``; None plus the failing probe evidence."""
+    argv = ["git", "-C", repo, "merge-base", "--is-ancestor", head, base]
+    rc, _out, err = _run_probe(ctx, argv, 30)
+    if rc == 0:
+        return True, None
+    if rc != 1:
+        return None, _probe_detail(argv, rc, err)
+    argv = ["git", "-C", repo, "cherry", base, head]
+    rc, out, err = _run_probe(ctx, argv, 60)
+    if rc != 0:
+        return None, _probe_detail(argv, rc, err)
+    return not any(line.startswith("+") for line in out.splitlines()), None
 
 
 def _worktree_merged(ctx: Context, repo: str, base: str, head: str) -> Optional[bool]:
     """True when every commit of ``head`` is in ``base`` by ancestry or by patch; None when undeterminable."""
-    rc, _ = ctx.run_command(["git", "-C", repo, "merge-base", "--is-ancestor", head, base], 30)
-    if rc == 0:
-        return True
-    if rc != 1:
-        return None
-    rc, out = ctx.run_command(["git", "-C", repo, "cherry", base, head], 60)
-    if rc != 0:
-        return None
-    return not any(line.startswith("+") for line in out.splitlines())
+    return _worktree_merged_probe(ctx, repo, base, head)[0]
 
 
 def _workspace_card_live(ctx: Context, path: str) -> bool:
@@ -4399,7 +4466,8 @@ class WorktreeHygiene(Invariant):
                "open card) that is clean with every commit already in base; or that holds unmerged commits or "
                "uncommitted changes and whose last commit is older than unmerged_max_age_seconds")
     evidence = ("merged_worktree (recoverable) | unmerged_worktree_stale | uncommitted_worktree_stale | "
-                "worktree_unreadable | worktree_list_unreadable (subject = worktree path; detail branch, commits)")
+                "worktree_unreadable | worktree_list_unreadable (subject = worktree path; detail branch, commits, "
+                "and for a failed probe its probe_argv, probe_exit_code and probe_stderr)")
 
     def check(self, ctx: Context) -> list[Finding]:
         cfg = ctx.config.get("worktree_hygiene") or {}
@@ -4409,9 +4477,9 @@ class WorktreeHygiene(Invariant):
         base = str(cfg.get("base") or "main")
         max_age = int(cfg.get("unmerged_max_age_seconds", 14 * 86400))
         acknowledged = {_realpath(p) for p in (cfg.get("acknowledged") or {})}
-        entries = _worktree_entries(ctx, repo)
+        entries, list_failure = _worktree_entries_probe(ctx, repo)
         if entries is None:
-            return [Finding(self.name, repo, "worktree_list_unreadable", {})]
+            return [Finding(self.name, repo, "worktree_list_unreadable", dict(list_failure or {}))]
         out: list[Finding] = []
         for entry in entries:
             path = str(entry.get("worktree") or "")
@@ -4421,21 +4489,37 @@ class WorktreeHygiene(Invariant):
                 continue
             head = str(entry.get("HEAD") or "")
             branch = str(entry.get("branch") or "").removeprefix("refs/heads/") or "detached"
-            rc, status = ctx.run_command(["git", "--no-optional-locks", "-C", path, "status", "--porcelain"], 30)
-            merged = _worktree_merged(ctx, repo, base, head) if head else None
+            status_argv = ["git", "--no-optional-locks", "-C", path, "status", "--porcelain"]
+            rc, status, status_err = _run_probe(ctx, status_argv, 30)
+            merged, merged_failure = _worktree_merged_probe(ctx, repo, base, head) if head else (None, None)
             if rc != 0 or merged is None:
-                out.append(Finding(self.name, path, "worktree_unreadable", {"branch": branch}))
+                # t_71704b97: record the probe that failed — its arguments, exit code
+                # and stderr — so a timeout (rc 124) is distinguishable from a git
+                # refusal without re-running the read.
+                failure = (_probe_detail(status_argv, rc, status_err) if rc != 0
+                           else dict(merged_failure or {}))
+                failure["branch"] = branch
+                out.append(Finding(self.name, path, "worktree_unreadable", failure))
                 continue
             dirty = bool(status.strip())
             if merged and not dirty:
                 out.append(Finding(self.name, path, "merged_worktree", {"branch": branch}, recoverable=True))
                 continue
-            rc, stamp = ctx.run_command(["git", "-C", path, "log", "-1", "--format=%ct", "HEAD"], 30)
-            age = ctx.now() - int(stamp.strip()) if rc == 0 and stamp.strip().isdigit() else None
+            stamp_argv = ["git", "-C", path, "log", "-1", "--format=%ct", "HEAD"]
+            rc, stamp, stamp_err = _run_probe(ctx, stamp_argv, 30)
+            stamp_text = stamp.strip()
+            age = ctx.now() - int(stamp_text) if rc == 0 and stamp_text.isdigit() else None
             if age is not None and age <= max_age:
                 continue
             signature = "uncommitted_worktree_stale" if dirty else "unmerged_worktree_stale"
-            out.append(Finding(self.name, path, signature, {"branch": branch}))
+            detail: dict = {"branch": branch}
+            if rc != 0 or age is None:
+                # The age probe is why this worktree looks stale: record it too.
+                detail = _probe_detail(stamp_argv, rc, stamp_err)
+                detail["branch"] = branch
+                if rc == 0:
+                    detail["probe_stdout"] = _one_line(stamp, PROBE_STDOUT_LIMIT)
+            out.append(Finding(self.name, path, signature, detail))
         return out
 
 
@@ -4620,6 +4704,21 @@ def run_command(argv: list[str], timeout: int) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
+def probe_command(argv: list[str], timeout: int) -> tuple[int, str, str]:
+    """Run one probe keeping stderr, for finding evidence (t_71704b97).
+
+    Returns ``(exit_code, stdout, stderr)``. A timeout or OSError reports rc 124
+    with the exception text in stderr — the same rc ``run_command`` reports — so
+    a finding can show which of the two happened.
+    """
+    try:
+        proc = subprocess.run(argv, capture_output=True, check=False, text=True, timeout=timeout,
+                              cwd=str(REPO_ROOT))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 124, "", f"{type(exc).__name__}: {exc}"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 def make_alert_sender(target: Optional[str]) -> Callable[[str, str], tuple[bool, str]]:
     def send(subject: str, text: str) -> tuple[bool, str]:
         if not target:
@@ -4728,6 +4827,7 @@ def build_context(args: argparse.Namespace) -> Context:
         kanban=kb.connect_closing,
         send_alert=make_alert_sender(config.get("alert_target")),
         run_command=run_command,
+        run_command_probe=probe_command,
         create_card=kanban_repair_card,
         dry_run=bool(args.dry_run),
         cron_trigger=make_cron_trigger(),

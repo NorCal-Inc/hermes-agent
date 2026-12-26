@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -76,7 +77,8 @@ class Alerts:
         return self.ok, "fake-sender"
 
 
-def _ctx(home: Path, *, clock=None, alerts=None, config=None, run_command=None, dry_run=False):
+def _ctx(home: Path, *, clock=None, alerts=None, config=None, run_command=None, dry_run=False,
+         run_command_probe=None):
     test_config = {"kanban_card_invariants": ["*"],
                    "alert_carded_escalations": True, "alert_resolved": True, "held_alert_after_seconds": 0}
     test_config.update(config or {})
@@ -87,6 +89,7 @@ def _ctx(home: Path, *, clock=None, alerts=None, config=None, run_command=None, 
         kanban=kb.connect_closing,
         send_alert=alerts if alerts is not None else Alerts(),
         run_command=run_command or (lambda argv, timeout: (0, "")),
+        run_command_probe=run_command_probe,
         create_card=shc.kanban_repair_card,
         now=clock or Clock(),
         dry_run=dry_run,
@@ -4437,6 +4440,106 @@ class TestWorktreeHygiene:
         live = _add_worktree(repo, workspace, "feat/live-card")
         _commit(live, "l.txt", days_ago=30)
         assert self._findings(kanban_home, repo, trees, acknowledged={str(parked): "parked"}) == set()
+
+    def _probe_runner(self, tokens, result):
+        """Fake three-value probe that fails only when every token is in argv."""
+        if isinstance(tokens, str):
+            tokens = [tokens]
+
+        def probe(argv, timeout):
+            if all(token in argv for token in tokens):
+                return result
+            proc = subprocess.run(argv, capture_output=True, check=False, text=True, timeout=timeout)
+            return proc.returncode, proc.stdout, proc.stderr
+
+        return probe
+
+    # --- t_71704b97: a finding whose probe failed records that probe's evidence ---
+
+    def test_unreadable_worktree_records_failing_probe_argv_exit_code_and_stderr(self, kanban_home, shared_repo):
+        repo, trees = shared_repo
+        wt = _add_worktree(repo, trees / "wt", "feat/wt")
+        _commit(wt, "w.txt")
+        noisy = "fatal: unable to read object\n" + "x" * 900 + "\nsecond line"
+        probe = self._probe_runner(["status", str(wt)], (124, "", noisy))
+        ctx = _ctx(kanban_home, config=_hygiene_config(repo, trees), run_command=_real_run,
+                   run_command_probe=probe)
+        (finding,) = shc.WorktreeHygiene().check(ctx)
+        assert finding.signature == "worktree_unreadable"
+        detail = finding.detail
+        assert detail["branch"] == "feat/wt"
+        assert detail["probe_argv"] == shlex.join(
+            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain"])
+        assert detail["probe_exit_code"] == "124"
+        assert len(detail["probe_stderr"]) == shc.PROBE_STDERR_LIMIT     # bounded
+        assert "\n" not in detail["probe_stderr"]                        # one line
+        assert detail["probe_stderr"].startswith("fatal: unable to read object x")
+
+    def test_worktree_list_failure_records_failing_probe_evidence(self, kanban_home, shared_repo):
+        repo, trees = shared_repo
+        probe = self._probe_runner(["worktree", "list", str(repo)],
+                                  (128, "", "fatal: not a git repository: '/gone'"))
+        ctx = _ctx(kanban_home, config=_hygiene_config(repo, trees), run_command=_real_run,
+                   run_command_probe=probe)
+        (finding,) = shc.WorktreeHygiene().check(ctx)
+        assert finding.signature == "worktree_list_unreadable"
+        assert finding.detail["probe_argv"] == shlex.join(
+            ["git", "--no-optional-locks", "-C", str(repo), "worktree", "list", "--porcelain"])
+        assert finding.detail["probe_exit_code"] == "128"
+        assert finding.detail["probe_stderr"] == "fatal: not a git repository: '/gone'"
+
+    def test_merge_determination_failure_records_its_own_probe_evidence(self, kanban_home, shared_repo):
+        repo, trees = shared_repo
+        wt = _add_worktree(repo, trees / "wt", "feat/wt")
+        _commit(wt, "w.txt")
+        probe = self._probe_runner("merge-base", (128, "", "fatal: Not a valid object name abc123"))
+        ctx = _ctx(kanban_home, config=_hygiene_config(repo, trees), run_command=_real_run,
+                   run_command_probe=probe)
+        (finding,) = shc.WorktreeHygiene().check(ctx)
+        assert finding.signature == "worktree_unreadable"
+        assert finding.detail["branch"] == "feat/wt"
+        assert "--is-ancestor" in finding.detail["probe_argv"]
+        assert finding.detail["probe_exit_code"] == "128"
+        assert "Not a valid object name" in finding.detail["probe_stderr"]
+
+    def test_stale_finding_records_the_age_probe_that_failed(self, kanban_home, shared_repo):
+        repo, trees = shared_repo
+        old = _add_worktree(repo, trees / "old", "feat/old")
+        _commit(old, "o.txt", days_ago=30)
+        timeout = "TimeoutExpired: Command 'git' timed out after 30 seconds"
+        probe = self._probe_runner(["log", str(old)], (124, "", timeout))
+        ctx = _ctx(kanban_home, config=_hygiene_config(repo, trees), run_command=_real_run,
+                   run_command_probe=probe)
+        (finding,) = shc.WorktreeHygiene().check(ctx)
+        assert finding.signature == "unmerged_worktree_stale"
+        assert finding.detail["branch"] == "feat/old"
+        assert "--format=%ct" in finding.detail["probe_argv"]
+        assert finding.detail["probe_exit_code"] == "124"
+        assert finding.detail["probe_stderr"] == timeout
+
+    def test_two_value_runner_still_records_probe_argv_and_exit_code(self, kanban_home, shared_repo):
+        """Contexts without a three-value probe keep working; stderr is empty, not absent."""
+        repo, trees = shared_repo
+        wt = _add_worktree(repo, trees / "wt", "feat/wt")
+        _commit(wt, "w.txt")
+
+        def runner(argv, timeout):
+            if "status" in argv and str(wt) in argv:
+                return 124, "TimeoutExpired: timed out"
+            return _real_run(argv, timeout)
+
+        ctx = _ctx(kanban_home, config=_hygiene_config(repo, trees), run_command=runner)
+        (finding,) = shc.WorktreeHygiene().check(ctx)
+        assert finding.signature == "worktree_unreadable"
+        assert finding.detail["probe_exit_code"] == "124"
+        assert finding.detail["probe_stderr"] == ""
+        assert finding.detail["probe_argv"] == shlex.join(
+            ["git", "--no-optional-locks", "-C", str(wt), "status", "--porcelain"])
+
+    def test_probe_command_reports_a_timeout_as_rc_124_with_the_exception_in_stderr(self):
+        rc, out, err = shc.probe_command([sys.executable, "-c", "import time; time.sleep(10)"], 1)
+        assert rc == 124 and out == ""
+        assert "TimeoutExpired" in err
 
 
 class TestMergedWorktreeRemoval:
