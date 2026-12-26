@@ -2354,13 +2354,62 @@ class VerdictReturnedToSubject(Invariant):
         return out
 
 
+# Kanban kernel events that land a card in status 'todo': kind -> the payload key
+# that carries the landing status, or None for kinds that always land in todo.
+# Mirrors every `UPDATE tasks SET status = 'todo'` in hermes_cli/kanban_db.py.
+_TODO_ENTRY_EVENT_STATUS_KEY: dict[str, Optional[str]] = {
+    "unblocked": "status",               # unblock_task: todo while a parent is still open
+    "review_reopened": "status",         # review -> todo when a parent reopened
+    "status": "status",                  # legacy status event (ancestor reopen -> todo)
+    "descendant_invalidated": "new_status",  # ancestor reopened the subtree -> todo
+    "dependency_wait": None,             # gated on an unfinished parent -> todo
+    "claim_rejected": None,              # ready -> todo (parents_not_done)
+    "repair_started": None,              # blocked subject parked behind its repair -> todo
+    "standalone_review_fail_routed_to_repair": None,  # review -> todo for its fail repair
+    "decomposed": None,                  # triage root waiting on its children -> todo
+    "specified": None,                   # triage -> todo
+}
+
+
+def _todo_since(conn, task_id: str, created_at: Any) -> int:
+    """Epoch at which ``task_id`` most recently ENTERED status 'todo' (t_f325ca37).
+
+    A card blocked for a long while keeps its original ``created_at``; aging it by
+    created_at reads the block as time-in-todo and fires the stall invariant the
+    second an unblock lands it in todo -- the live t_854991cd case: blocked ~20 min,
+    unblocked into todo, promoted 45 s later, but created_at was 3920 s old. The
+    todo episode starts at the transition into todo, so the newest todo-entry event
+    wins; created_at remains the floor for a card created in todo (the normal
+    verifier-child shape) or one whose entry wrote no event (never under-ages).
+    """
+    since = int(created_at or 0)
+    kinds = tuple(_TODO_ENTRY_EVENT_STATUS_KEY)
+    marks = ",".join("?" for _ in kinds)
+    for ev in conn.execute(
+        f"SELECT kind, payload, created_at FROM task_events "
+        f"WHERE task_id = ? AND kind IN ({marks}) AND created_at >= ? ORDER BY id DESC",
+        (task_id, *kinds, since),
+    ):
+        key = _TODO_ENTRY_EVENT_STATUS_KEY[ev["kind"]]
+        if key is not None:
+            try:
+                if json.loads(ev["payload"] or "{}").get(key) != "todo":
+                    continue  # that transition landed in ready/review, not todo
+            except (json.JSONDecodeError, AttributeError):
+                continue
+        return int(ev["created_at"])
+    return since
+
+
 class VerifierChildStalledInTodo(Invariant):
     name = "verifier_child_stalled_in_todo"
     tier = TIER_LIGHT
-    source = "kanban.db tasks/task_links (codex_verify children of pending subjects)"
+    source = "kanban.db tasks/task_links/task_events (codex_verify children of pending subjects)"
     failure = ("a codex_verify child of a subject pending verification has sat in todo longer than "
-               "verifier_todo_stall_seconds (the refused repair-leg PASS retry shape)")
-    evidence = "codex_verifier_child_stalled_in_todo; detail subject"
+               "verifier_todo_stall_seconds (the refused repair-leg PASS retry shape); the stall is "
+               "measured from the last transition INTO todo (unblock/dependency_wait/...), not from "
+               "created_at, so a long-blocked card is not reported on the unblock->promote hop")
+    evidence = "codex_verifier_child_stalled_in_todo; detail subject + todo_seconds"
 
     def check(self, ctx: Context) -> list[Finding]:
         kb = _kb()
@@ -2375,9 +2424,10 @@ class VerifierChildStalledInTodo(Invariant):
                 "AND s.verification_state = ?",
                 (*_vlanes(kb), kb.VERIFICATION_PENDING),
             ).fetchall():
-                if now - int(row["created_at"] or now) > stall:
+                todo_since = _todo_since(conn, row["id"], row["created_at"])
+                if now - todo_since > stall:
                     out.append(Finding(self.name, row["id"], "codex_verifier_child_stalled_in_todo",
-                                       {"subject": row["parent_id"]}))
+                                       {"subject": row["parent_id"], "todo_seconds": now - todo_since}))
         return out
 
 

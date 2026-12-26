@@ -1603,6 +1603,27 @@ class TestVerdictReturnedToSubject:
 
 
 class TestVerifierChildStalledInTodo:
+    def _parked_verifier(self, conn, *, created_at, events=()):
+        """A codex_verify child of a pending subject, sitting in 'todo'.
+
+        ``events`` are (kind, payload|None, created_at) rows written straight into
+        task_events (kb._append_event stamps time.time(), i.e. the real clock the
+        fake Clock does not share).
+        """
+        subject = _subject_with_route(conn)
+        child = kb._open_verifier_child(conn, subject)
+        assert child is not None
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'todo', created_at = ? WHERE id = ?",
+                         (int(created_at), child))
+            for kind, payload, at in events:
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                    "VALUES (?, NULL, ?, ?, ?)",
+                    (child, kind, json.dumps(payload) if payload is not None else None, int(at)),
+                )
+        return subject, child
+
     def test_codex_verifier_parked_in_todo_is_a_finding(self, kanban_home):
         with kb.connect_closing() as conn:
             subject = _subject_with_route(conn)
@@ -1611,12 +1632,54 @@ class TestVerifierChildStalledInTodo:
                 conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (child,))
         findings = shc.VerifierChildStalledInTodo().check(_ctx(kanban_home))
         assert _signatures(findings) == [(child, "codex_verifier_child_stalled_in_todo")]
+        assert findings[0].detail["todo_seconds"] > 900
 
     def test_a_ready_verifier_is_healthy(self, kanban_home):
         with kb.connect_closing() as conn:
             subject = _subject_with_route(conn)
             assert kb.get_task(conn, kb._open_verifier_child(conn, subject)).status == "ready"
         assert shc.VerifierChildStalledInTodo().check(_ctx(kanban_home)) == []
+
+    def test_unblock_into_todo_does_not_age_by_created_at(self, kanban_home):
+        """t_f325ca37 / t_854991cd: blocked ~20 min, unblocked into todo 45 s ago.
+
+        created_at is 3920 s old; the todo episode is 45 s old and about to be
+        promoted. No finding -- the pre-fix created_at age produced one.
+        """
+        clock = Clock()
+        with kb.connect_closing() as conn:
+            self._parked_verifier(
+                conn, created_at=clock() - 3920,
+                events=[("unblocked", {"status": "todo", "resume_status": "ready"}, clock() - 45)])
+        assert shc.VerifierChildStalledInTodo().check(_ctx(kanban_home, clock=clock)) == []
+
+    def test_the_todo_clock_still_runs_from_the_unblock(self, kanban_home):
+        """An unblock is a fresh start, not an exemption: 1000 s in todo still fires."""
+        clock = Clock()
+        with kb.connect_closing() as conn:
+            _, child = self._parked_verifier(
+                conn, created_at=clock() - 3920,
+                events=[("unblocked", {"status": "todo", "resume_status": "ready"}, clock() - 1000)])
+        findings = shc.VerifierChildStalledInTodo().check(_ctx(kanban_home, clock=clock))
+        assert _signatures(findings) == [(child, "codex_verifier_child_stalled_in_todo")]
+        assert 1000 <= findings[0].detail["todo_seconds"] < 1100
+
+    def test_unblock_that_landed_in_ready_does_not_reset_the_todo_clock(self, kanban_home):
+        """unblock_task writes payload None (landed 'ready'); that is not a todo entry."""
+        clock = Clock()
+        with kb.connect_closing() as conn:
+            _, child = self._parked_verifier(
+                conn, created_at=clock() - 3920, events=[("unblocked", None, clock() - 30)])
+        findings = shc.VerifierChildStalledInTodo().check(_ctx(kanban_home, clock=clock))
+        assert _signatures(findings) == [(child, "codex_verifier_child_stalled_in_todo")]
+
+    def test_gating_on_an_unfinished_parent_starts_the_todo_clock(self, kanban_home):
+        clock = Clock()
+        with kb.connect_closing() as conn:
+            self._parked_verifier(
+                conn, created_at=clock() - 3920,
+                events=[("dependency_wait", {"reason": "parent_not_done", "demoted": True}, clock() - 60)])
+        assert shc.VerifierChildStalledInTodo().check(_ctx(kanban_home, clock=clock)) == []
 
 
 class TestGatewayPlatformsConnected:
